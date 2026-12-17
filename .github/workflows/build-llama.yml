@@ -16,11 +16,21 @@ jobs:
       - name: Clone llama.cpp
         run: git clone --depth 1 https://github.com/ggml-org/llama.cpp
 
-      - name: Build (CPU + Vulkan)
+      - name: Build (armv8.2-a+dotprod+fp16 for Snapdragon 888, no native, + Vulkan)
         run: |
           cd llama.cpp
-          cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 2>&1 | tee cmake_config.log
           cmake --build build --config Release -j "$(nproc)" --target llama-mtmd-cli llama-server llama-cli
+          echo "--- cmake 配置里与架构相关的行 ---"
+          grep -i -E 'Manually-specified|march|native|GGML_CPU_ARM_ARCH' cmake_config.log | head -n 12 || true
+
+      - name: Verify target arch
+        run: |
+          cd llama.cpp/build/bin
+          for f in libggml-cpu.so libggml-base.so libggml-vulkan.so libllama.so libmtmd.so llama-mtmd-cli; do
+            echo "== $f: $(readelf -A "$f" | grep -E 'Tag_CPU_(name|arch)' | sed 's/^ *//' | sort -u | tr '\n' ' ')"
+          done
 
       - name: Package
         run: |
@@ -29,8 +39,7 @@ jobs:
           tar -czf llama-aarch64.tar.gz -C out llama-bin
           ls -lh llama-aarch64.tar.gz
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: llama-aarch64
           path: llama-aarch64.tar.gz
