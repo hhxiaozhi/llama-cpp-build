@@ -25,7 +25,7 @@ defaults:
 
 jobs:
   convert:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 300
     env:
       QVER: "2.40.0.251030"
@@ -39,15 +39,16 @@ jobs:
         run: |
           nproc; free -h; df -h / /mnt
           sudo mkdir -p "$W" && sudo chown "$USER" "$W"
+          python3 --version
 
-      - name: Install LLVM runtime libs for the converter
+      - name: Install runtime libs (LLVM + libpython) for the converter
         run: |
           sudo apt-get update -qq
-          for p in libc++1 libc++abi1 libunwind-18 libunwind-17 libunwind-16 libunwind-15 libunwind-14 libstdc++6 libgcc-s1 zlib1g; do
+          for p in libc++1 libc++abi1 libc++1-14 libc++abi1-14 libunwind-18 libunwind-17 libunwind-16 libunwind-15 libunwind-14 libpython3.10 libstdc++6 libgcc-s1 zlib1g patchelf; do
             if sudo apt-get install -y -qq "$p" >/dev/null 2>&1; then echo "installed $p"; else echo "not available: $p"; fi
           done
           echo "--- runtime libs now present ---"
-          ldconfig -p | grep -E 'libc\+\+\.so\.1|libc\+\+abi\.so\.1|libunwind\.so\.1' || echo "(none found)"
+          ldconfig -p | grep -E 'libc\+\+\.so\.1|libc\+\+abi\.so\.1|libunwind\.so\.1|libpython3\.10' || echo "(none found)"
 
       - name: Download toolkit and ONNX (parallel, resumable)
         run: |
@@ -97,40 +98,49 @@ jobs:
           du -sh "$W/qairt/${QVER}"
           df -h /mnt | tail -n 1
 
-      - name: Verify converter shared-library deps (fail fast)
-        run: |
-          cd "$W/qairt/${QVER}"
-          RAW_OUT=$( { find lib/python/qti/aisw -name '*.so*' -print0 2>/dev/null | xargs -0 -r ldd 2>/dev/null; \
-                       for b in qnn-context-binary-generator qnn-model-lib-generator qnn-net-run; do ldd "bin/x86_64-linux-clang/$b" 2>/dev/null; done; } )
-          echo "--- raw 'not found' lines (unique) ---"
-          printf '%s\n' "$RAW_OUT" | grep 'not found' | sed 's/^[[:space:]]*//' | sort -u | head -n 40 || true
-          MISSING=$( printf '%s\n' "$RAW_OUT" | awk '/not found/{print $1}' | sort -u )
-          if [ -n "$MISSING" ]; then
-            printf '%s\n' "$MISSING" | sed 's/^/MISSING_LIB: /'
-            exit 1
-          fi
-          echo "all converter shared-library deps present"
-
       - name: Linux dependencies for the toolkit
         run: |
           cd "$W/qairt/${QVER}/bin"
           yes | sudo ./check-linux-dependency.sh >/tmp/dep.log 2>&1 || true
           tail -n 5 /tmp/dep.log || true
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"
-
-      - name: Python dependencies
+      - name: Python dependencies (system python 3.10)
         run: |
-          python -m pip install --upgrade pip >/dev/null
-          pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
+          python3 --version
+          python3 -m pip --version >/dev/null 2>&1 || sudo apt-get install -y -qq python3-pip
+          python3 -m pip install --upgrade pip >/dev/null 2>&1 || true
+          python3 -m pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
             opencv-python-headless pandas scipy scikit-optimize optuna plotly xlsxwriter pytest paramiko pathlib2 2>&1 | tail -n 3
+
+      - name: Functional precheck (import the converter frontend)
+        run: |
+          cd "$W/qairt/${QVER}"
+          source bin/envsetup.sh
+          export PYTHONPATH="$PWD/lib/python:${PYTHONPATH:-}"
+          IMP='from qti.aisw.converters.onnx import OnnxConverterFrontend; print("CONVERTER_IMPORT_OK")'
+          if python3 -c "$IMP" 2>/tmp/imp1.err; then
+            echo "precheck: converter imports fine"
+          else
+            echo "--- first import failed ---"; tail -n 6 /tmp/imp1.err
+            if grep -q 'libpython3' /tmp/imp1.err; then
+              echo "removing DT_NEEDED libpython3.10.so.1.0 from bundled extensions (patchelf)"
+              find lib/python -name '*.so*' -print0 | xargs -0 -r -n1 patchelf --remove-needed libpython3.10.so.1.0 2>/dev/null || true
+            fi
+            if python3 -c "$IMP" 2>/tmp/imp2.err; then
+              echo "precheck: converter imports fine (after patchelf)"
+            else
+              echo "CONVERTER_IMPORT_FAILED"
+              tail -n 8 /tmp/imp2.err
+              exit 1
+            fi
+          fi
+          echo "--- remaining unresolved deps in bundled extensions (excluding libGenie/libpython) ---"
+          find lib/python -name '*.so*' -print0 | xargs -0 -r ldd 2>/dev/null | grep 'not found' | grep -v -E 'libGenie|libpython' | sed 's/^[[:space:]]*//' | sort -u | head -n 20 || true
 
       - name: Fix ONNX shapes (auto-adapt input names and ranks)
         run: |
           cd "$W"
-          python - <<'PY'
+          python3 - <<'PY'
           import os, collections, onnx, numpy as np
           from onnx import numpy_helper
           N, GH, GW = int(os.environ['RAW']), int(os.environ['GH']), int(os.environ['GW'])
@@ -212,7 +222,7 @@ jobs:
           source "../qairt/${QVER}/bin/envsetup.sh"
           ( time qnn-model-lib-generator -c model.cpp -b model.so -o . ) 2>&1 | tee modgen.log | tail -n 15
           ls -la model.so
-          python - <<'PY'
+          python3 - <<'PY'
           import numpy as np, os, json
           N = int(os.environ['RAW'])
           rng = np.random.default_rng(0)
