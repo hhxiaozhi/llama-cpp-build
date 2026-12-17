@@ -104,12 +104,12 @@ jobs:
           yes | sudo ./check-linux-dependency.sh >/tmp/dep.log 2>&1 || true
           tail -n 5 /tmp/dep.log || true
 
-      - name: Python dependencies (system python 3.10)
+      - name: Python dependencies (system python 3.10 + onnxruntime for surgery/verify)
         run: |
           python3 --version
           python3 -m pip --version >/dev/null 2>&1 || sudo apt-get install -y -qq python3-pip
           python3 -m pip install --upgrade pip >/dev/null 2>&1 || true
-          python3 -m pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
+          python3 -m pip install "numpy<2" "onnx==1.17.0" "onnxruntime==1.17.3" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
             opencv-python-headless pandas scipy scikit-optimize optuna plotly xlsxwriter pytest paramiko pathlib2 2>&1 | tail -n 3
 
       - name: Functional precheck (import the converter frontend)
@@ -134,73 +134,139 @@ jobs:
               exit 1
             fi
           fi
-          echo "--- remaining unresolved deps in bundled extensions (excluding libGenie/libpython) ---"
-          find lib/python -name '*.so*' -print0 | xargs -0 -r ldd 2>/dev/null | grep 'not found' | grep -v -E 'libGenie|libpython' | sed 's/^[[:space:]]*//' | sort -u | head -n 20 || true
 
-      - name: Fix ONNX shapes (auto-adapt input names and ranks)
+      - name: Bake grid, fold constant region into initializers, verify equivalence
         run: |
           cd "$W"
-          python3 - <<'PY'
-          import os, collections, onnx, numpy as np
-          from onnx import numpy_helper
+          mkdir -p out
+          df -h /mnt | tail -n 1
+          python3 - <<'PY' 2>&1 | tee out/surgery.log
+          import os, sys, time, collections
+          import numpy as np
+          import onnx
+          from onnx import numpy_helper, helper, TensorProto
+          import onnxruntime as ort
+
           N, GH, GW = int(os.environ['RAW']), int(os.environ['GH']), int(os.environ['GW'])
           assert GH * GW == N, 'raw_patches must equal grid_h*grid_w'
+          os.chdir(os.environ['W'])
+          so = ort.SessionOptions(); so.log_severity_level = 3
+          print('onnx', onnx.__version__, '| onnxruntime', ort.__version__)
           m = onnx.load('vision_encoder.onnx', load_external_data=False)
           g = m.graph
-          print('opset', [(o.domain or 'ai.onnx', o.version) for o in m.opset_import], 'ir', m.ir_version, 'nodes', len(g.node), 'inits', len(g.initializer))
-          for x in list(g.input):
-              dims = [(d.dim_value if d.dim_value else (d.dim_param or '?')) for d in x.type.tensor_type.shape.dim]
-              print('input', repr(x.name), 'elem_type', x.type.tensor_type.elem_type, dims)
-          for x in list(g.output):
-              dims = [(d.dim_value if d.dim_value else (d.dim_param or '?')) for d in x.type.tensor_type.shape.dim]
-              print('output', repr(x.name), 'elem_type', x.type.tensor_type.elem_type, dims)
-          c = collections.Counter(n.op_type for n in g.node)
-          print('ops:', ', '.join('%s=%d' % kv for kv in c.most_common()))
-          ins = [x.name for x in g.input]
+          print('nodes', len(g.node), '| inits', len(g.initializer), '| inputs', [x.name for x in g.input])
+
+          # ---- 1. bake the grid (grid_thw becomes an initializer) ----
           grid_in = [x for x in g.input if 'grid' in x.name.lower()]
           pix_in = [x for x in g.input if 'pixel' in x.name.lower()]
-          if not grid_in and len(pix_in) == 1:
-              cand = [x for x in g.input if x.name != pix_in[0].name]
-              if len(cand) == 1:
-                  grid_in = cand
-                  print('note: no input named *grid*, treating', cand[0].name, 'as grid input')
-          if len(grid_in) != 1 or len(pix_in) != 1:
-              print('ERROR cannot identify exactly one grid input and one pixel input; inputs are', ins)
-              raise SystemExit(1)
+          assert len(grid_in) == 1 and len(pix_in) == 1, [x.name for x in g.input]
           gname, pname = grid_in[0].name, pix_in[0].name
-          others = [n for n in ins if n not in (gname, pname)]
-          if others:
-              print('ERROR unexpected extra inputs', others)
-              raise SystemExit(1)
           gdims = list(grid_in[0].type.tensor_type.shape.dim)
-          et = grid_in[0].type.tensor_type.elem_type
-          np_dt = np.int32 if et == 6 else np.int64
-          val = [1, GH, GW]
-          arr = np.array([val], dtype=np_dt) if len(gdims) >= 2 else np.array(val, dtype=np_dt)
+          np_dt = np.int32 if grid_in[0].type.tensor_type.elem_type == TensorProto.INT32 else np.int64
+          arr = np.array([[1, GH, GW]], dtype=np_dt) if len(gdims) >= 2 else np.array([1, GH, GW], dtype=np_dt)
           for i, x in enumerate(g.input):
               if x.name == gname:
-                  del g.input[i]
-                  break
+                  del g.input[i]; break
           g.initializer.append(numpy_helper.from_array(arr, gname))
-          print('baked', gname, '=', arr.tolist(), 'shape', list(arr.shape), 'dtype', np.dtype(np_dt).name)
           pdims = pix_in[0].type.tensor_type.shape.dim
-          nd = len(pdims)
-          want = [1, N, 1176] if nd == 3 else ([N, 1176] if nd == 2 else None)
-          if want is None:
-              print('ERROR pixel input rank', nd, 'unsupported')
-              raise SystemExit(1)
+          want = [N, 1176] if len(pdims) == 2 else [1, N, 1176]
           for i, d in enumerate(pdims):
-              if d.dim_value and d.dim_value != want[i]:
-                  print('ERROR pixel dim', i, 'is concrete', d.dim_value, 'but expected', want[i])
-                  raise SystemExit(1)
-              d.ClearField('dim_param')
-              d.dim_value = want[i]
-          print('pixel', pname, 'dims set to', want)
-          assert [x.name for x in g.input] == [pname], [x.name for x in g.input]
-          onnx.save(m, 'vision_fixed.onnx')
-          print('saved vision_fixed.onnx', os.path.getsize('vision_fixed.onnx'), 'bytes (weights remain in vision_encoder.onnx_data)')
+              assert not d.dim_value or d.dim_value == want[i], (i, d.dim_value, want[i])
+              d.ClearField('dim_param'); d.dim_value = want[i]
+          for o in g.output:
+              d0 = o.type.tensor_type.shape.dim[0]
+              d0.ClearField('dim_param'); d0.dim_value = N
+          print('baked grid', gname, '=', arr.tolist(), '| pixel', pname, want)
+          onnx.save(m, 'vision_baked.onnx')
+
+          # ---- 2. constant region = nodes that do not depend on pixel_values ----
+          init_names = {t.name for t in g.initializer}
+          const_tensors = set(init_names)
+          is_const = [False] * len(g.node)
+          changed = True
+          while changed:
+              changed = False
+              for i, n in enumerate(g.node):
+                  if is_const[i]: continue
+                  if all((inp == '' or inp in const_tensors) for inp in n.input):
+                      is_const[i] = True; changed = True
+                      const_tensors.update(o for o in n.output if o)
+          consumers = collections.defaultdict(list)
+          for i, n in enumerate(g.node):
+              for inp in n.input:
+                  consumers[inp].append(i)
+          boundary = [o for i, n in enumerate(g.node) if is_const[i] for o in n.output
+                      if o and any(not is_const[c] for c in consumers.get(o, []))]
+          nc = sum(is_const)
+          print('const-region nodes %d | data-region nodes %d | boundary tensors %d' % (nc, len(g.node) - nc, len(boundary)))
+          print('const-region ops:', collections.Counter(n.op_type for i, n in enumerate(g.node) if is_const[i]).most_common())
+
+          # ---- 3. evaluate the constant region (ORT first, onnx.reference as fallback) ----
+          sub_nodes = [g.node[i] for i in range(len(g.node)) if is_const[i]]
+          used_inits = {inp for n in sub_nodes for inp in n.input if inp in init_names}
+          sub = helper.make_graph(sub_nodes, 'const_region', [], [helper.make_empty_tensor_value_info(o) for o in boundary])
+          sub.initializer.extend([t for t in g.initializer if t.name in used_inits])
+          sub_model = helper.make_model(sub, opset_imports=list(m.opset_import), ir_version=m.ir_version)
+          onnx.external_data_helper.load_external_data_for_model(sub_model, base_dir=os.getcwd())
+          outs = None
+          t0 = time.time()
+          try:
+              sess = ort.InferenceSession(sub_model.SerializeToString(), so, providers=['CPUExecutionProvider'])
+              outs = sess.run(None, {})
+              del sess
+              print('constant region evaluated with ORT in %.1fs' % (time.time() - t0))
+          except Exception as e:
+              print('ORT on constant region failed: %s %s' % (type(e).__name__, str(e)[:400]))
+              from onnx.reference import ReferenceEvaluator
+              outs = ReferenceEvaluator(sub_model).run(None, {})
+              print('constant region evaluated with onnx.reference in %.1fs' % (time.time() - t0))
+          new_inits = []
+          for name, v in zip(boundary, outs):
+              a = np.asarray(v)
+              assert a.dtype != object, (name, type(v))
+              print('  boundary %-50s %s %s %d bytes' % (name[:50], a.shape, a.dtype, a.nbytes))
+              new_inits.append(numpy_helper.from_array(a, name))
+          del sub_model, outs
+
+          # ---- 4. build the fixed graph: data nodes + weights + boundary constants ----
+          keep_nodes = [g.node[i] for i in range(len(g.node)) if not is_const[i]]
+          bnames = set(boundary)
+          used = {inp for n in keep_nodes for inp in n.input if inp}
+          fixed_inits = [t for t in g.initializer if t.name in used and t.name not in bnames] + new_inits
+          new_g = helper.make_graph(keep_nodes, g.name, list(g.input), list(g.output), fixed_inits)
+          new_m = helper.make_model(new_g, opset_imports=list(m.opset_import), ir_version=m.ir_version)
+          available = {t.name for t in new_g.initializer} | {x.name for x in new_g.input}
+          produced = set(); dangling = []
+          for n in new_g.node:
+              for inp in n.input:
+                  if inp and inp not in available and inp not in produced:
+                      dangling.append((n.op_type, n.name, inp))
+              produced.update(o for o in n.output if o)
+          assert not dangling, 'DANGLING %s' % dangling[:10]
+          assert all(o.name in produced for o in new_g.output), 'graph output not produced'
+          opc = collections.Counter(n.op_type for n in new_g.node)
+          print('fixed graph: nodes %d | inits %d | ops: %s' % (len(new_g.node), len(new_g.initializer), opc.most_common()))
+          forb = {'Loop', 'If', 'Scan', 'SequenceEmpty', 'SequenceConstruct', 'SequenceAt', 'SequenceInsert',
+                  'SequenceErase', 'SequenceLength', 'SplitToSequence', 'ConcatFromSequence'}
+          left = forb & set(opc)
+          assert not left, 'FORBIDDEN_OPS_REMAIN %s' % left
+          onnx.save(new_m, 'vision_fixed.onnx')
+          print('saved vision_fixed.onnx', os.path.getsize('vision_fixed.onnx'), 'bytes (weights stay in vision_encoder.onnx_data)')
+
+          # ---- 5. verify: baked (with Loop/Sequence) vs fixed must agree ----
+          x = np.random.default_rng(0).standard_normal((N, 1176)).astype(np.float32)
+          s1 = ort.InferenceSession('vision_baked.onnx', so, providers=['CPUExecutionProvider'])
+          t0 = time.time(); y1 = s1.run(None, {pname: x})[0]; t1 = time.time() - t0; del s1
+          print('baked model: %s in %.1fs' % (y1.shape, t1))
+          s2 = ort.InferenceSession('vision_fixed.onnx', so, providers=['CPUExecutionProvider'])
+          t0 = time.time(); y2 = s2.run(None, {pname: x})[0]; t2 = time.time() - t0; del s2
+          diff = float(np.abs(y1 - y2).max()); scale = float(np.abs(y1).max())
+          print('fixed model: %s in %.1fs | maxdiff %.3e | maxabs %.3e' % (y2.shape, t2, diff, scale))
+          assert y1.shape == y2.shape and diff <= 1e-2 * max(1.0, scale), 'VERIFY_FAILED'
+          print('SURGERY_OK')
           PY
           ls -la "$W"/*.onnx*
+          df -h /mnt | tail -n 1
 
       - name: ONNX -> model.cpp (fp16)
         run: |
@@ -211,7 +277,7 @@ jobs:
           ( time qnn-onnx-converter --input_network ../vision_fixed.onnx --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 80
           ls -la
           echo "--- converter warnings/errors ---"
-          grep -i -E 'unsupported|not supported|error|warn' convert.log | head -n 30 || true
+          grep -i -E 'No translation|unsupported|not supported|error|warn' convert.log | head -n 30 || true
           df -h /mnt | tail -n 1
           rm -f ../vision_encoder.onnx_data
           echo "freed vision_encoder.onnx_data"
@@ -247,14 +313,14 @@ jobs:
           cd "$W/out"
           mkdir -p dist/sdk-android/lib
           cp bin/qwen2vl_vision_v68.bin bin/qwen2vl_vision_v68.sha256 dist/
-          cp convert.log ctxgen.log modgen.log dist/ 2>/dev/null || true
+          cp convert.log ctxgen.log modgen.log surgery.log dist/ 2>/dev/null || true
           cp -r "../qairt/${QVER}/include" dist/sdk-android/
           cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtp.so "../qairt/${QVER}"/lib/aarch64-android/libQnnSystem.so dist/sdk-android/lib/ 2>/dev/null || true
           cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtpV68*.so dist/sdk-android/lib/ 2>/dev/null || true
           ls dist/sdk-android/lib
           tar -czf dist/sdk-android.tar.gz -C dist sdk-android && rm -rf dist/sdk-android
           ls -la dist
-          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4)))."
+          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4))). Constant region (rotary positions, masks) folded to initializers before conversion."
           gh release create "$TAG" --repo "$REPO" --title "Qwen2-VL vision QNN v68 raw=${RAW} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
           gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           echo "published $TAG"
@@ -265,6 +331,7 @@ jobs:
         with:
           name: convert-logs
           path: |
+            ${{ env.W }}/out/surgery.log
             ${{ env.W }}/out/convert.log
             ${{ env.W }}/out/modgen.log
             ${{ env.W }}/out/ctxgen.log
