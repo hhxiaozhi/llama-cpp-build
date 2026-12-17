@@ -15,6 +15,10 @@ on:
         description: "Grid width in raw patches (14px each)"
         required: true
         default: "32"
+      use_onnxsim:
+        description: "Run onnxsim (memory heavy) before the sweep"
+        required: true
+        default: "false"
 
 permissions:
   contents: write
@@ -33,6 +37,7 @@ jobs:
       RAW: ${{ inputs.raw_patches }}
       GH: ${{ inputs.grid_h }}
       GW: ${{ inputs.grid_w }}
+      USE_SIM: ${{ inputs.use_onnxsim }}
       TAG: qnn-v68-r${{ github.run_number }}
     steps:
       - name: Environment (work dir on the disk with more free space)
@@ -144,7 +149,7 @@ jobs:
             fi
           fi
 
-      - name: Bake grid, fold constants (onnxsim + own sweep), verify equivalence
+      - name: Bake grid, fold constants (own sweep, optional onnxsim), verify equivalence
         run: |
           cd "$W"
           mkdir -p out
@@ -430,7 +435,7 @@ jobs:
           check_dangling(g)
           onnx.save(m, 'vision_folded.onnx')
 
-          # ---- C. onnxsim (own venv) ----
+          # ---- C. onnxsim (own venv, optional) ----
           VENV_PY = os.path.join(os.environ['W'], 'simenv', 'bin', 'python')
           SIM_CODE = r'''
           import os, time, onnx, onnxsim
@@ -444,14 +449,19 @@ jobs:
           print("onnxsim ok=%s in %.1fs nodes=%d inits=%d" % (ok, time.time() - t, len(m.graph.node), len(m.graph.initializer)), flush=True)
           print("saved vision_sim.onnx %d bytes + data %d bytes" % (os.path.getsize("vision_sim.onnx"), os.path.getsize("vision_sim.onnx.data")), flush=True)
           '''
-          r = subprocess.run([VENV_PY, '-c', SIM_CODE], capture_output=True, text=True)
-          print('--- onnxsim rc=%d ---' % r.returncode)
-          print(r.stdout[-3000:])
-          if r.returncode != 0:
-              print('onnxsim stderr tail:', r.stderr[-2500:])
-          sim_ok = r.returncode == 0 and os.path.exists('vision_sim.onnx') and os.path.exists('vision_sim.onnx.data') \
-              and os.path.getsize('vision_sim.onnx.data') > 2e9
-          print('onnxsim result usable: %s' % sim_ok, flush=True)
+          USE_SIM = os.environ.get('USE_SIM', 'false') == 'true'
+          if not USE_SIM:
+              print('onnxsim skipped (USE_SIM=false): sweep runs directly on vision_folded.onnx', flush=True)
+              sim_ok = False
+          else:
+              r = subprocess.run([VENV_PY, '-c', SIM_CODE], capture_output=True, text=True)
+              print('--- onnxsim rc=%d ---' % r.returncode)
+              print(r.stdout[-3000:])
+              if r.returncode != 0:
+                  print('onnxsim stderr tail:', r.stderr[-2500:])
+              sim_ok = r.returncode == 0 and os.path.exists('vision_sim.onnx') and os.path.exists('vision_sim.onnx.data') \
+                  and os.path.getsize('vision_sim.onnx.data') > 2e9
+              print('onnxsim result usable: %s' % sim_ok, flush=True)
 
           # ---- D. sweep: shapes -> constants -> inline If, until stable ----
           m2 = onnx.load('vision_sim.onnx' if sim_ok else 'vision_folded.onnx', load_external_data=False)
@@ -685,7 +695,7 @@ jobs:
           ls dist/sdk-android/lib
           tar -czf dist/sdk-android.tar.gz -C dist sdk-android && rm -rf dist/sdk-android
           ls -la dist
-          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4))). Constant region folded (rotary positions, masks), Shape/If control flow eliminated, output verified against the original graph with onnxruntime."
+          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4))). Constant region folded (rotary positions, masks), Shape/If control flow eliminated (onnxsim=${USE_SIM}), output verified against the original graph with onnxruntime."
           gh release create "$TAG" --repo "$REPO" --title "Qwen2-VL vision QNN v68 raw=${RAW} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
           gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           echo "published $TAG"
