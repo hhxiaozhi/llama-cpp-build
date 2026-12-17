@@ -1,0 +1,193 @@
+name: Convert Qwen2-VL vision encoder to QNN (HTP v68)
+
+on:
+  workflow_dispatch:
+    inputs:
+      raw_patches:
+        description: "Raw patch count (grid_t=1, grid_h*grid_w). 1024 = 32x32 = 256 image tokens"
+        required: true
+        default: "1024"
+      grid_h:
+        description: "Grid height in raw patches (14px each)"
+        required: true
+        default: "32"
+      grid_w:
+        description: "Grid width in raw patches (14px each)"
+        required: true
+        default: "32"
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      QVER: "2.40.0.251030"
+      W: /mnt/qwork
+      RAW: ${{ inputs.raw_patches }}
+      GH: ${{ inputs.grid_h }}
+      GW: ${{ inputs.grid_w }}
+      TAG: qnn-v68-r${{ github.run_number }}
+    steps:
+      - name: Environment
+        run: |
+          nproc; free -h; df -h / /mnt
+          sudo mkdir -p "$W" && sudo chown "$USER" "$W"
+
+      - name: Download toolkit and ONNX (parallel, resumable)
+        run: |
+          cd "$W"
+          dl() {
+            url=$1; out=$2; min=$3
+            for i in $(seq 1 8); do
+              curl -sSL --retry 3 -C - -f -o "$out" "$url" || true
+              sz=$(stat -c%s "$out" 2>/dev/null || echo 0)
+              if [ "$sz" -gt "$min" ]; then echo "ok $out $sz bytes"; return 0; fi
+              echo "retry $i $out ($sz)"; sleep 10
+            done
+            echo "FAILED $out"; return 1
+          }
+          dl "https://huggingface.co/csukuangfj/qnn-toolkit/resolve/main/v${QVER}.zip" "v${QVER}.zip" 1300000000 &
+          dl "https://huggingface.co/onnx-community/Qwen2-VL-2B-Instruct/resolve/main/onnx/vision_encoder.onnx" vision_encoder.onnx 10000 &
+          dl "https://huggingface.co/onnx-community/Qwen2-VL-2B-Instruct/resolve/main/onnx/vision_encoder.onnx_data" vision_encoder.onnx_data 2500000000 &
+          wait || true
+          z=$(stat -c%s "v${QVER}.zip" 2>/dev/null || echo 0)
+          o=$(stat -c%s vision_encoder.onnx 2>/dev/null || echo 0)
+          d=$(stat -c%s vision_encoder.onnx_data 2>/dev/null || echo 0)
+          echo "zip=$z onnx=$o data=$d"
+          [ "$z" -gt 1300000000 ] && [ "$o" -gt 10000 ] && [ "$d" -gt 2500000000 ] || { echo "download incomplete"; exit 1; }
+
+      - name: Unzip toolkit
+        run: |
+          cd "$W"
+          unzip -q "v${QVER}.zip" && rm -f "v${QVER}.zip"
+          ls "qairt/${QVER}"
+          echo "--- x86_64-linux-clang HTP libs ---"
+          ls "qairt/${QVER}/lib/x86_64-linux-clang" | grep -i -E 'htp|system|model' | tr '\n' ' ' || true
+          echo
+          echo "--- aarch64-android v68 ---"
+          ls "qairt/${QVER}/lib/aarch64-android" | grep -i -E 'v68|libQnnHtp\.so|libQnnSystem\.so' | tr '\n' ' ' || true
+          echo
+          du -sh "qairt/${QVER}"
+
+      - name: Linux dependencies for the toolkit
+        run: |
+          cd "$W/qairt/${QVER}/bin"
+          yes | sudo ./check-linux-dependency.sh >/tmp/dep.log 2>&1 || true
+          tail -n 5 /tmp/dep.log || true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Python dependencies
+        run: |
+          python -m pip install --upgrade pip >/dev/null
+          pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
+            opencv-python-headless pandas scipy scikit-optimize optuna plotly xlsxwriter pytest paramiko pathlib2 2>&1 | tail -n 3
+
+      - name: Fix ONNX shapes (bake grid, static patch count)
+        run: |
+          cd "$W"
+          python - <<'PY'
+          import os, collections, onnx, numpy as np
+          from onnx import numpy_helper
+          N, GH, GW = int(os.environ['RAW']), int(os.environ['GH']), int(os.environ['GW'])
+          assert GH * GW == N, "raw_patches must equal grid_h*grid_w"
+          m = onnx.load('vision_encoder.onnx', load_external_data=False)
+          print('opset', m.opset_import[0].version, 'ir', m.ir_version, 'nodes', len(m.graph.node))
+          for i in m.graph.input:
+              dims = [(d.dim_value if d.dim_value else d.dim_param) for d in i.type.tensor_type.shape.dim]
+              print('input', i.name, i.type.tensor_type.elem_type, dims)
+          for o in m.graph.output:
+              dims = [(d.dim_value if d.dim_value else d.dim_param) for d in o.type.tensor_type.shape.dim]
+              print('output', o.name, o.type.tensor_type.elem_type, dims)
+          c = collections.Counter(n.op_type for n in m.graph.node)
+          print('ops:', ', '.join('%s=%d' % kv for kv in c.most_common()))
+          g = m.graph
+          names = [x.name for x in g.input]
+          grids = [n for n in names if 'grid' in n.lower()]
+          assert grids, 'no grid input found'
+          for n in grids:
+              for i, x in enumerate(g.input):
+                  if x.name == n:
+                      del g.input[i]; break
+              g.initializer.append(numpy_helper.from_array(np.array([[1, GH, GW]], dtype=np.int64), n))
+              print('baked', n, '=[[1,%d,%d]]' % (GH, GW))
+          assert [x.name for x in g.input] == ['pixel_values'], 'unexpected remaining inputs: %s' % [x.name for x in g.input]
+          dims = g.input[0].type.tensor_type.shape.dim
+          assert dims[1].dim_value == 1176, 'unexpected patch dim %s' % dims[1].dim_value
+          dims[0].ClearField('dim_param'); dims[0].dim_value = N
+          onnx.save(m, 'vision_fixed.onnx')
+          print('saved vision_fixed.onnx', os.path.getsize('vision_fixed.onnx'), 'bytes (external data vision_encoder.onnx_data)')
+          PY
+
+      - name: ONNX -> model.cpp (fp16)
+        run: |
+          cd "$W"
+          source "qairt/${QVER}/bin/envsetup.sh"
+          mkdir -p out && cd out
+          ( time qnn-onnx-converter --input_network ../vision_fixed.onnx --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 60
+          ls -la
+          grep -i -E 'unsupported|not supported|error' convert.log | head -n 20 || true
+
+      - name: Model library + context binary (v68)
+        run: |
+          cd "$W/out"
+          source "../qairt/${QVER}/bin/envsetup.sh"
+          ( time qnn-model-lib-generator -c model.cpp -b model.so -o . ) 2>&1 | tee modgen.log | tail -n 15
+          ls -la model.so
+          python - <<'PY'
+          import numpy as np, os, json
+          N = int(os.environ['RAW'])
+          rng = np.random.default_rng(0)
+          (rng.standard_normal((N, 1176)) * 0.05).astype(np.float32).tofile('pixel_values.raw')
+          with open('input_list.yaml', 'w') as f:
+              f.write('input_list:\n  - pixel_values: %s/out/pixel_values.raw\n' % os.environ['W'])
+          json.dump({"backend_extensions": {"shared_library_path": "libQnnHtpV68Stub.so",
+                                             "config_file_path": "htp_ext_config.json"}},
+                    open('backend_config.json', 'w'), indent=2)
+          json.dump({}, open('htp_ext_config.json', 'w'))
+          print(open('input_list.yaml').read(), open('backend_config.json').read())
+          PY
+          ( time qnn-context-binary-generator --backend libQnnHtp.so --model_file model.so --input_list input_list.yaml --binary_file qwen2vl_vision_v68.bin --output_dir bin --config_file backend_config.json ) 2>&1 | tee ctxgen.log | tail -n 40
+          ls -la bin
+          ( cd bin && sha256sum qwen2vl_vision_v68.bin > qwen2vl_vision_v68.sha256 && cat qwen2vl_vision_v68.sha256 )
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd "$W/out"
+          mkdir -p dist/sdk-android/lib
+          cp bin/qwen2vl_vision_v68.bin bin/qwen2vl_vision_v68.sha256 dist/
+          cp convert.log ctxgen.log modgen.log dist/ 2>/dev/null || true
+          cp -r "../qairt/${QVER}/include" dist/sdk-android/
+          cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtp.so "../qairt/${QVER}"/lib/aarch64-android/libQnnSystem.so dist/sdk-android/lib/ 2>/dev/null || true
+          cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtpV68*.so dist/sdk-android/lib/ 2>/dev/null || true
+          ls dist/sdk-android/lib
+          tar -czf dist/sdk-android.tar.gz -C dist sdk-android && rm -rf dist/sdk-android
+          ls -la dist
+          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4)))."
+          gh release create "$TAG" --repo "$REPO" --title "Qwen2-VL vision QNN v68 raw=${RAW} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
+          gh release upload "$TAG" --repo "$REPO" dist/* --clobber
+          echo "published $TAG"
+
+      - name: Save logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: convert-logs
+          path: |
+            ${{ env.W }}/out/convert.log
+            ${{ env.W }}/out/modgen.log
+            ${{ env.W }}/out/ctxgen.log
+          if-no-files-found: ignore
+          retention-days: 14
