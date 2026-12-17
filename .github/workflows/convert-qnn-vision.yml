@@ -92,40 +92,68 @@ jobs:
           pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
             opencv-python-headless pandas scipy scikit-optimize optuna plotly xlsxwriter pytest paramiko pathlib2 2>&1 | tail -n 3
 
-      - name: Fix ONNX shapes (bake grid, static patch count)
+      - name: Fix ONNX shapes (auto-adapt input names and ranks)
         run: |
           cd "$W"
           python - <<'PY'
           import os, collections, onnx, numpy as np
           from onnx import numpy_helper
           N, GH, GW = int(os.environ['RAW']), int(os.environ['GH']), int(os.environ['GW'])
-          assert GH * GW == N, "raw_patches must equal grid_h*grid_w"
+          assert GH * GW == N, 'raw_patches must equal grid_h*grid_w'
           m = onnx.load('vision_encoder.onnx', load_external_data=False)
-          print('opset', m.opset_import[0].version, 'ir', m.ir_version, 'nodes', len(m.graph.node))
-          for i in m.graph.input:
-              dims = [(d.dim_value if d.dim_value else d.dim_param) for d in i.type.tensor_type.shape.dim]
-              print('input', i.name, i.type.tensor_type.elem_type, dims)
-          for o in m.graph.output:
-              dims = [(d.dim_value if d.dim_value else d.dim_param) for d in o.type.tensor_type.shape.dim]
-              print('output', o.name, o.type.tensor_type.elem_type, dims)
-          c = collections.Counter(n.op_type for n in m.graph.node)
-          print('ops:', ', '.join('%s=%d' % kv for kv in c.most_common()))
           g = m.graph
-          names = [x.name for x in g.input]
-          grids = [n for n in names if 'grid' in n.lower()]
-          assert grids, 'no grid input found'
-          for n in grids:
-              for i, x in enumerate(g.input):
-                  if x.name == n:
-                      del g.input[i]; break
-              g.initializer.append(numpy_helper.from_array(np.array([[1, GH, GW]], dtype=np.int64), n))
-              print('baked', n, '=[[1,%d,%d]]' % (GH, GW))
-          assert [x.name for x in g.input] == ['pixel_values'], 'unexpected remaining inputs: %s' % [x.name for x in g.input]
-          dims = g.input[0].type.tensor_type.shape.dim
-          assert dims[1].dim_value == 1176, 'unexpected patch dim %s' % dims[1].dim_value
-          dims[0].ClearField('dim_param'); dims[0].dim_value = N
+          print('opset', [(o.domain or 'ai.onnx', o.version) for o in m.opset_import], 'ir', m.ir_version, 'nodes', len(g.node), 'inits', len(g.initializer))
+          for x in list(g.input):
+              dims = [(d.dim_value if d.dim_value else (d.dim_param or '?')) for d in x.type.tensor_type.shape.dim]
+              print('input', repr(x.name), 'elem_type', x.type.tensor_type.elem_type, dims)
+          for x in list(g.output):
+              dims = [(d.dim_value if d.dim_value else (d.dim_param or '?')) for d in x.type.tensor_type.shape.dim]
+              print('output', repr(x.name), 'elem_type', x.type.tensor_type.elem_type, dims)
+          c = collections.Counter(n.op_type for n in g.node)
+          print('ops:', ', '.join('%s=%d' % kv for kv in c.most_common()))
+          ins = [x.name for x in g.input]
+          grid_in = [x for x in g.input if 'grid' in x.name.lower()]
+          pix_in = [x for x in g.input if 'pixel' in x.name.lower()]
+          if not grid_in and len(pix_in) == 1:
+              cand = [x for x in g.input if x.name != pix_in[0].name]
+              if len(cand) == 1:
+                  grid_in = cand
+                  print('note: no input named *grid*, treating', cand[0].name, 'as grid input')
+          if len(grid_in) != 1 or len(pix_in) != 1:
+              print('ERROR cannot identify exactly one grid input and one pixel input; inputs are', ins)
+              raise SystemExit(1)
+          gname, pname = grid_in[0].name, pix_in[0].name
+          others = [n for n in ins if n not in (gname, pname)]
+          if others:
+              print('ERROR unexpected extra inputs', others)
+              raise SystemExit(1)
+          gdims = list(grid_in[0].type.tensor_type.shape.dim)
+          et = grid_in[0].type.tensor_type.elem_type
+          np_dt = np.int32 if et == 6 else np.int64
+          val = [1, GH, GW]
+          arr = np.array([val], dtype=np_dt) if len(gdims) >= 2 else np.array(val, dtype=np_dt)
+          for i, x in enumerate(g.input):
+              if x.name == gname:
+                  del g.input[i]
+                  break
+          g.initializer.append(numpy_helper.from_array(arr, gname))
+          print('baked', gname, '=', arr.tolist(), 'shape', list(arr.shape), 'dtype', np.dtype(np_dt).name)
+          pdims = pix_in[0].type.tensor_type.shape.dim
+          nd = len(pdims)
+          want = [1, N, 1176] if nd == 3 else ([N, 1176] if nd == 2 else None)
+          if want is None:
+              print('ERROR pixel input rank', nd, 'unsupported')
+              raise SystemExit(1)
+          for i, d in enumerate(pdims):
+              if d.dim_value and d.dim_value != want[i]:
+                  print('ERROR pixel dim', i, 'is concrete', d.dim_value, 'but expected', want[i])
+                  raise SystemExit(1)
+              d.ClearField('dim_param')
+              d.dim_value = want[i]
+          print('pixel', pname, 'dims set to', want)
+          assert [x.name for x in g.input] == [pname], [x.name for x in g.input]
           onnx.save(m, 'vision_fixed.onnx')
-          print('saved vision_fixed.onnx', os.path.getsize('vision_fixed.onnx'), 'bytes (external data vision_encoder.onnx_data)')
+          print('saved vision_fixed.onnx', os.path.getsize('vision_fixed.onnx'), 'bytes (weights remain in vision_encoder.onnx_data)')
           PY
 
       - name: ONNX -> model.cpp (fp16)
