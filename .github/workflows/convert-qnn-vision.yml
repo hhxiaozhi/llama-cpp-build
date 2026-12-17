@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 300
     env:
       QVER: "2.40.0.251030"
+      ZIPMIN: 1390000000
       W: /tmp/qwork
       RAW: ${{ inputs.raw_patches }}
       GH: ${{ inputs.grid_h }}
@@ -49,6 +50,7 @@ jobs:
           sudo mkdir -p "$BASE" && sudo chown "$USER" "$BASE"
           sudo rm -rf /tmp/qwork && sudo ln -s "$BASE" /tmp/qwork
           echo "workdir on $BASE, free $((AV / 1000000000))GB"
+          echo "toolkit version: ${QVER} (zip must be > ${ZIPMIN} bytes)"
           python3 --version
 
       - name: Install runtime libs (LLVM + libpython) for the converter
@@ -73,7 +75,7 @@ jobs:
             done
             echo "FAILED $out"; return 1
           }
-          dl "https://huggingface.co/csukuangfj/qnn-toolkit/resolve/main/v${QVER}.zip" "v${QVER}.zip" 1300000000 &
+          dl "https://huggingface.co/csukuangfj/qnn-toolkit/resolve/main/v${QVER}.zip" "v${QVER}.zip" "$ZIPMIN" &
           dl "https://huggingface.co/onnx-community/Qwen2-VL-2B-Instruct/resolve/main/onnx/vision_encoder.onnx" vision_encoder.onnx 10000 &
           dl "https://huggingface.co/onnx-community/Qwen2-VL-2B-Instruct/resolve/main/onnx/vision_encoder.onnx_data" vision_encoder.onnx_data 2500000000 &
           wait || true
@@ -81,7 +83,7 @@ jobs:
           o=$(stat -c%s vision_encoder.onnx 2>/dev/null || echo 0)
           d=$(stat -c%s vision_encoder.onnx_data 2>/dev/null || echo 0)
           echo "zip=$z onnx=$o data=$d"
-          [ "$z" -gt 1300000000 ] && [ "$o" -gt 10000 ] && [ "$d" -gt 2500000000 ] || { echo "download incomplete"; exit 1; }
+          [ "$z" -gt "$ZIPMIN" ] && [ "$o" -gt 10000 ] && [ "$d" -gt 2500000000 ] || { echo "download incomplete"; exit 1; }
 
       - name: Unzip toolkit and drop unused platform dirs
         run: |
@@ -129,28 +131,36 @@ jobs:
           python3 -m pip install "onnxruntime>=1.17" 2>&1 | tail -n 3
           python3 -c "import onnxruntime as o; print('MAIN_ORT_OK', o.__version__)" || { echo "MAIN_ORT_INSTALL_FAILED"; exit 1; }
 
-      - name: Functional precheck (import the converter frontend)
+      - name: Functional precheck (import the converter frontend, onnx version ladder)
         run: |
           cd "$W/qairt/${QVER}"
           source bin/envsetup.sh
           export PYTHONPATH="$PWD/lib/python:${PYTHONPATH:-}"
           IMP='from qti.aisw.converters.onnx import OnnxConverterFrontend; print("CONVERTER_IMPORT_OK")'
-          if python3 -c "$IMP" 2>/tmp/imp1.err; then
-            echo "precheck: converter imports fine"
-          else
-            echo "--- first import failed ---"; tail -n 6 /tmp/imp1.err
-            if grep -q 'libpython3' /tmp/imp1.err; then
-              echo "removing DT_NEEDED libpython3.10.so.1.0 from bundled extensions (patchelf)"
+          try_import() {
+            if python3 -c "$IMP" 2>/tmp/imp.err; then return 0; fi
+            if grep -q 'libpython3' /tmp/imp.err; then
+              echo "removing DT_NEEDED libpython from bundled extensions (patchelf)"
               find lib/python -name '*.so*' -print0 | xargs -0 -r -n1 patchelf --remove-needed libpython3.10.so.1.0 2>/dev/null || true
+              if python3 -c "$IMP" 2>/tmp/imp.err; then return 0; fi
             fi
-            if python3 -c "$IMP" 2>/tmp/imp2.err; then
-              echo "precheck: converter imports fine (after patchelf)"
-            else
-              echo "CONVERTER_IMPORT_FAILED"
-              tail -n 8 /tmp/imp2.err
-              exit 1
-            fi
+            return 1
+          }
+          OK=0
+          if try_import; then
+            echo "precheck: converter imports fine with onnx $(python3 -c 'import onnx;print(onnx.__version__)')"
+            OK=1
+          else
+            echo "--- first import failed ---"
+            tail -n 6 /tmp/imp.err || true
+            for v in 1.14.1 1.12.0 1.10.1; do
+              echo "--- retry with onnx==$v ---"
+              python3 -m pip install -q "onnx==$v" 2>&1 | tail -n 2 || true
+              if try_import; then echo "precheck: converter imports fine with onnx $v"; OK=1; break; fi
+              tail -n 4 /tmp/imp.err || true
+            done
           fi
+          [ "$OK" = 1 ] || { echo "CONVERTER_IMPORT_FAILED"; exit 1; }
 
       - name: Bake grid, fold constants (own sweep, optional onnxsim), verify equivalence
         run: |
@@ -530,7 +540,7 @@ jobs:
           cd out
           IN="$W/vision_final.onnx"
           echo float32 > in_dtype.txt
-          echo "convert input: $IN ($(stat -c%s "$IN") bytes) + external weights $(stat -c%s "$W/vision_final.onnx.data" 2>/dev/null || echo '?') bytes"
+          echo "convert input: $IN ($(stat -c%s "$IN") bytes) + external weights $(stat -c%s "$W/vision_encoder.onnx_data" 2>/dev/null || echo '?') bytes"
           df -h "$W" | tail -n 1
           ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 60
           ls -la model.cpp model.bin 2>&1
@@ -542,55 +552,17 @@ jobs:
           echo "freed ONNX files"
           df -h "$W" | tail -n 1
 
-      - name: Model library + context binary (v68)
+      - name: Package serialized fp16 model (context binary must be prepared on device; no x86 v68 host stub in this toolkit)
         run: |
           cd "$W/out"
-          source "../qairt/${QVER}/bin/envsetup.sh"
-          export ADSP_LIBRARY_PATH="$QNN_SDK_ROOT/lib/x86_64-linux-clang"
-          echo "QNN_SDK_ROOT=$QNN_SDK_ROOT"
-          echo "ADSP_LIBRARY_PATH=$ADSP_LIBRARY_PATH"
-          echo "--- all v68 stubs in the SDK ---"
-          find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | sed 's/^/  /' || true
-          echo "--- all v68 skels in the SDK ---"
-          find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Skel.so' 2>/dev/null | sed 's/^/  /' || true
-          STUB=""
-          if [ -f "$ADSP_LIBRARY_PATH/libQnnHtpV68Stub.so" ]; then
-            STUB="$ADSP_LIBRARY_PATH/libQnnHtpV68Stub.so"
-          else
-            STUB=$(find "$QNN_SDK_ROOT/lib/x86_64-linux-clang" -name 'libQnnHtpV68Stub.so' 2>/dev/null | head -n 1 || true)
-          fi
-          echo "v68 stub: ${STUB:-NOT FOUND in x86_64-linux-clang}"
-          if [ -z "$STUB" ]; then
-            echo "V68_STUB_MISSING"
-            exit 1
-          fi
-          cp -f "$STUB" ./libQnnHtpV68Stub.so
-          export STUB
-          ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_vision -o . -t x86_64-linux-clang ) 2>&1 | tee modgen.log | tail -n 20
-          SO=$(find "$W/out" -name 'libqwen2vl_vision.so' | head -n 1)
-          if [ -z "$SO" ] || [ ! -s "$SO" ]; then echo "MODEL_LIB_MISSING"; tail -n 20 modgen.log; exit 1; fi
-          echo "model lib: $SO ($(stat -c%s "$SO") bytes)"
-          rm -f model.cpp model.bin
-          echo "freed model.cpp and model.bin"
-          df -h "$W" | tail -n 1
-          python3 - <<'PY'
-          import numpy as np, os, json
-          N = int(os.environ['RAW'])
-          rng = np.random.default_rng(0)
-          (rng.standard_normal((N, 1176)) * 0.05).astype(np.float32).tofile('pixel_values.raw')
-          with open('input_list.yaml', 'w') as f:
-              f.write('input_list:\n  - pixel_values: %s/out/pixel_values.raw\n' % os.environ['W'])
-          cfg = {"backend_extensions": {"shared_library_path": os.environ['STUB'],
-                                        "config_file_path": os.path.join(os.getcwd(), 'htp_ext_config.json')}}
-          json.dump(cfg, open('backend_config.json', 'w'), indent=2)
-          json.dump({}, open('htp_ext_config.json', 'w'))
-          print('backend_config:', json.dumps(cfg))
-          PY
-          ( time qnn-context-binary-generator --backend libQnnHtp.so --model_file "$SO" --input_list input_list.yaml --binary_file qwen2vl_vision_v68.bin --output_dir bin --config_file backend_config.json ) 2>&1 | tee ctxgen.log | tail -n 40
-          ls -la bin
-          [ -s bin/qwen2vl_vision_v68.bin ] || { echo "CONTEXT_BINARY_MISSING"; exit 1; }
-          ( cd bin && sha256sum qwen2vl_vision_v68.bin > qwen2vl_vision_v68.sha256 && cat qwen2vl_vision_v68.sha256 )
-          rm -f "$SO"
+          ls -la model.cpp model.bin 2>&1
+          echo "--- first tensor hints in model.cpp ---"
+          grep -n -m 10 -E '"pixel_values"|"image_features"' model.cpp | cut -c1-160 || true
+          [ -s model.bin ] || { echo "MODEL_BIN_MISSING"; exit 1; }
+          mv -f model.bin qwen2vl_vision_fp16_model.bin
+          rm -f model.cpp model.so
+          sha256sum qwen2vl_vision_fp16_model.bin > qwen2vl_vision_fp16_model.sha256
+          cat qwen2vl_vision_fp16_model.sha256 | tee model_sha.log
           df -h "$W" | tail -n 1
 
       - name: Publish release
@@ -600,16 +572,15 @@ jobs:
         run: |
           cd "$W/out"
           mkdir -p dist/sdk-android/lib
-          cp bin/qwen2vl_vision_v68.bin bin/qwen2vl_vision_v68.sha256 dist/
-          cp convert.log ctxgen.log modgen.log simplify.log dist/ 2>/dev/null || true
+          cp qwen2vl_vision_fp16_model.bin qwen2vl_vision_fp16_model.sha256 dist/
+          cp convert.log simplify.log model_sha.log dist/ 2>/dev/null || true
           cp -r "../qairt/${QVER}/include" dist/sdk-android/
-          cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtp.so "../qairt/${QVER}"/lib/aarch64-android/libQnnSystem.so dist/sdk-android/lib/ 2>/dev/null || true
-          cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtpV68*.so dist/sdk-android/lib/ 2>/dev/null || true
-          find "../qairt/${QVER}" -name 'libQnnHtpV68Skel.so' -exec cp {} dist/sdk-android/lib/ \; 2>/dev/null || true
-          ls dist/sdk-android/lib
+          cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtp*.so "../qairt/${QVER}"/lib/aarch64-android/libQnnSystem.so dist/sdk-android/lib/ 2>/dev/null || true
+          cp "../qairt/${QVER}"/lib/hexagon-v68/unsigned/libQnnHtpV68Skel.so dist/sdk-android/lib/ 2>/dev/null || true
+          ls -la dist/sdk-android/lib
           tar -czf dist/sdk-android.tar.gz -C dist sdk-android && rm -rf dist/sdk-android
           ls -la dist
-          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4))). Constant region folded (rotary positions, masks), Shape/If control flow eliminated (onnxsim=${USE_SIM}), output verified against the original graph with onnxruntime (maxdiff reported in simplify.log)."
+          NOTES="Qwen2-VL-2B vision encoder as a serialized fp16 QNN model (onnx-community vision_encoder.onnx, converted with QAIRT ${QVER}; input pixel_values [${RAW},1176], output image_features [$((RAW/4)),1536]; grid 1x${GH}x${GW} baked, output verified against the original graph with onnxruntime). No context binary: this toolkit has no x86 v68 host stub, so graph prepare must happen on device with libQnnHtpV68Stub/libQnnHtpV68Skel (android libs + skel are in sdk-android.tar.gz)."
           gh release create "$TAG" --repo "$REPO" --title "Qwen2-VL vision QNN v68 raw=${RAW} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
           gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           echo "published $TAG"
@@ -622,7 +593,6 @@ jobs:
           path: |
             ${{ env.W }}/out/simplify.log
             ${{ env.W }}/out/convert.log
-            ${{ env.W }}/out/modgen.log
-            ${{ env.W }}/out/ctxgen.log
+            ${{ env.W }}/out/model_sha.log
           if-no-files-found: ignore
           retention-days: 14
