@@ -40,6 +40,13 @@ jobs:
           nproc; free -h; df -h / /mnt
           sudo mkdir -p "$W" && sudo chown "$USER" "$W"
 
+      - name: Install LLVM C++ runtime (libc++1) for the converter
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libc++1 libc++abi1 || sudo apt-get install -y -qq libc++1-18 libc++abi1-18 || true
+          echo "--- libc++ on the runner ---"
+          ldconfig -p | grep -i -E 'libc\+\+\.so\.1' || true
+
       - name: Download toolkit and ONNX (parallel, resumable)
         run: |
           cd "$W"
