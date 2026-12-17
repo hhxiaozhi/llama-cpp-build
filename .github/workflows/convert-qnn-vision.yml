@@ -530,7 +530,7 @@ jobs:
           cd out
           IN="$W/vision_final.onnx"
           echo float32 > in_dtype.txt
-          echo "convert input: $IN ($(stat -c%s "$IN") bytes) + external weights $(stat -c%s "$W/vision_final.onnx.data") bytes"
+          echo "convert input: $IN ($(stat -c%s "$IN") bytes) + external weights $(stat -c%s "$W/vision_final.onnx.data" 2>/dev/null || echo '?') bytes"
           df -h "$W" | tail -n 1
           ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 60
           ls -la model.cpp model.bin 2>&1
@@ -547,7 +547,19 @@ jobs:
           cd "$W/out"
           source "../qairt/${QVER}/bin/envsetup.sh"
           export ADSP_LIBRARY_PATH="$QNN_SDK_ROOT/lib/x86_64-linux-clang"
+          echo "QNN_SDK_ROOT=$QNN_SDK_ROOT"
           echo "ADSP_LIBRARY_PATH=$ADSP_LIBRARY_PATH"
+          echo "--- v68 stubs in the SDK ---"
+          find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | sed 's/^/  /'
+          STUB="$ADSP_LIBRARY_PATH/libQnnHtpV68Stub.so"
+          if [ ! -f "$STUB" ]; then
+            STUB=$(find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | grep 'x86_64-linux-clang' | head -n 1)
+            [ -n "$STUB" ] || STUB=$(find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | head -n 1)
+          fi
+          echo "v68 stub: ${STUB:-NOT FOUND}"
+          [ -n "$STUB" ] && [ -f "$STUB" ] || { echo "V68_STUB_MISSING"; exit 1; }
+          cp -f "$STUB" ./libQnnHtpV68Stub.so
+          export STUB
           ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_vision -o . -t x86_64-linux-clang ) 2>&1 | tee modgen.log | tail -n 20
           SO=$(find "$W/out" -name 'libqwen2vl_vision.so' | head -n 1)
           if [ -z "$SO" ] || [ ! -s "$SO" ]; then echo "MODEL_LIB_MISSING"; tail -n 20 modgen.log; exit 1; fi
@@ -562,17 +574,17 @@ jobs:
           (rng.standard_normal((N, 1176)) * 0.05).astype(np.float32).tofile('pixel_values.raw')
           with open('input_list.yaml', 'w') as f:
               f.write('input_list:\n  - pixel_values: %s/out/pixel_values.raw\n' % os.environ['W'])
-          json.dump({"backend_extensions": {"shared_library_path": "libQnnHtpV68Stub.so",
-                                             "config_file_path": "htp_ext_config.json"}},
-                    open('backend_config.json', 'w'), indent=2)
+          cfg = {"backend_extensions": {"shared_library_path": os.environ['STUB'],
+                                        "config_file_path": os.path.join(os.getcwd(), 'htp_ext_config.json')}}
+          json.dump(cfg, open('backend_config.json', 'w'), indent=2)
           json.dump({}, open('htp_ext_config.json', 'w'))
-          print('input dtype float32 |', open('input_list.yaml').read(), open('backend_config.json').read())
+          print('backend_config:', json.dumps(cfg))
           PY
           ( time qnn-context-binary-generator --backend libQnnHtp.so --model_file "$SO" --input_list input_list.yaml --binary_file qwen2vl_vision_v68.bin --output_dir bin --config_file backend_config.json ) 2>&1 | tee ctxgen.log | tail -n 40
           ls -la bin
           [ -s bin/qwen2vl_vision_v68.bin ] || { echo "CONTEXT_BINARY_MISSING"; exit 1; }
           ( cd bin && sha256sum qwen2vl_vision_v68.bin > qwen2vl_vision_v68.sha256 && cat qwen2vl_vision_v68.sha256 )
-          rm -f "$SO" model.cpp model.bin
+          rm -f "$SO"
           df -h "$W" | tail -n 1
 
       - name: Publish release
