@@ -342,9 +342,11 @@ jobs:
                       defs = set()
                       _collect_defs(br, defs)
                       mp = {}
-                      for i, nm in enumerate(br.input):
+                      for i, vi in enumerate(br.input):
+                          nm = vi.name
                           mp[nm] = n.input[1 + i] if 1 + i < len(n.input) else nm
-                      for i, nm in enumerate(br.output):
+                      for i, vi in enumerate(br.output):
+                          nm = vi.name
                           mp[nm] = n.output[i] if i < len(n.output) else nm
                       _rename(br, mp, tag, defs)
                       lifted.extend(br.initializer)
@@ -467,7 +469,7 @@ jobs:
           m2 = onnx.load('vision_sim.onnx' if sim_ok else 'vision_folded.onnx', load_external_data=False)
           g2 = m2.graph
           del g2.value_info[:]
-          for rnd in range(8):
+          for rnd in range(12):
               a = fold_const(m2)
               b = fold_shapes(m2)
               c = inline_ifs(m2)
