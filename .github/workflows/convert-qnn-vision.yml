@@ -111,14 +111,15 @@ jobs:
           yes | sudo ./check-linux-dependency.sh >/tmp/dep.log 2>&1 || true
           tail -n 5 /tmp/dep.log || true
 
-      - name: Python dependencies (system python 3.10 + onnxruntime for surgery/verify)
+      - name: Python dependencies (system python 3.10, verified onnxruntime)
         run: |
           python3 --version
           python3 -m pip --version >/dev/null 2>&1 || sudo apt-get install -y -qq python3-pip
           python3 -m pip install --upgrade pip >/dev/null 2>&1 || true
           python3 -m pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
             opencv-python-headless pandas scipy scikit-optimize optuna plotly xlsxwriter pytest paramiko pathlib2 2>&1 | tail -n 2
-          python3 -m pip install "onnxruntime==1.31.1" 2>&1 | tail -n 2 || python3 -m pip install "onnxruntime>=1.20" 2>&1 | tail -n 2
+          python3 -m pip install "onnxruntime>=1.17" 2>&1 | tail -n 3
+          python3 -c "import onnxruntime as o; print('MAIN_ORT_OK', o.__version__)" || { echo "MAIN_ORT_INSTALL_FAILED"; exit 1; }
 
       - name: Functional precheck (import the converter frontend)
         run: |
@@ -149,8 +150,9 @@ jobs:
           mkdir -p out
           df -h "$W" | tail -n 1
           python3 -m venv "$W/simenv"
-          "$W/simenv/bin/pip" install -q onnxsim 2>&1 | tail -n 2
-          "$W/simenv/bin/python" -c "import onnxsim, onnx, onnxruntime; print('simenv: onnx', onnx.__version__, '| ort', onnxruntime.__version__)"
+          "$W/simenv/bin/pip" install -q --upgrade pip 2>&1 | tail -n 1
+          "$W/simenv/bin/pip" install -q onnxsim "onnxruntime>=1.17" 2>&1 | tail -n 2
+          "$W/simenv/bin/python" -c "import onnxsim, onnx, onnxruntime; print('SIMENV_OK onnx', onnx.__version__, '| ort', onnxruntime.__version__)" || { echo "SIMENV_FAILED"; exit 1; }
           python3 - <<'PY' 2>&1 | tee out/simplify.log
           import os, sys, time, copy, collections, subprocess
           import numpy as np
