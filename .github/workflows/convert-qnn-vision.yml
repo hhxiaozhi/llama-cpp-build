@@ -101,17 +101,12 @@ jobs:
           rm -rf bin/windows* docs examples 2>/dev/null || true
           echo "--- lib platforms after cleanup ---"
           ls lib | tr '\n' ' '; echo
-          echo "--- x86_64-linux-clang HTP libs ---"
-          ls lib/x86_64-linux-clang | grep -i -E 'htp|system|model' | tr '\n' ' ' || true
-          echo
-          echo "--- x86_64-linux-clang v68 ---"
-          ls lib/x86_64-linux-clang | grep -i 'v68' | tr '\n' ' ' || true
-          echo
           echo "--- aarch64-android v68 ---"
           ls lib/aarch64-android | grep -i -E 'v68|libQnnHtp\.so|libQnnSystem\.so' | tr '\n' ' ' || true
           echo
-          echo "--- v68 Skel anywhere in the SDK ---"
-          find . -name 'libQnnHtpV68Skel.so' 2>/dev/null | head -n 5
+          echo "--- android host tools ---"
+          ls bin/aarch64-android 2>/dev/null | tr '\n' ' ' || true
+          echo
           du -sh "$W/qairt/${QVER}"
           df -h "$W" | tail -n 1
 
@@ -502,7 +497,7 @@ jobs:
           print('final ops: %s' % ', '.join('%s=%d' % kv for kv in opc.most_common()), flush=True)
           print('saved vision_final.onnx %d bytes (weights external)' % os.path.getsize('vision_final.onnx'))
 
-          # ---- E. verify baked (Loop/Sequence/If intact) vs final ----
+          # ---- E. verify baked (Loop/Sequence/If intact) vs final; save reference input/output raws ----
           x = np.random.default_rng(0).standard_normal((N, 1176)).astype(np.float32)
           s1 = ort.InferenceSession('vision_baked.onnx', so, providers=['CPUExecutionProvider'])
           t0 = time.time()
@@ -518,6 +513,10 @@ jobs:
           scale = float(np.abs(y1).max())
           print('baked %s in %.1fs | final %s in %.1fs | maxdiff %.3e | maxabs %.3e' % (y1.shape, t1, y2.shape, t2, diff, scale), flush=True)
           assert y1.shape == y2.shape and diff <= 1e-2 * max(1.0, scale), 'VERIFY_FAILED'
+          np.ascontiguousarray(x).tofile(os.path.join(os.environ['W'], 'out', 'ref_input_fp32.raw'))
+          x.astype(np.float16).tofile(os.path.join(os.environ['W'], 'out', 'ref_input_fp16.raw'))
+          np.ascontiguousarray(y2, dtype=np.float32).tofile(os.path.join(os.environ['W'], 'out', 'ref_output_fp32.raw'))
+          print('reference raws saved: ref_input_fp32.raw, ref_input_fp16.raw, ref_output_fp32.raw', flush=True)
           print('SURGERY_OK', flush=True)
 
           # ---- cleanup ----
@@ -530,7 +529,7 @@ jobs:
                   if os.path.exists(f):
                       os.remove(f)
           PY
-          ls -la "$W"/*.onnx* 2>/dev/null
+          ls -la "$W"/*.onnx* "$W"/out/*.raw 2>/dev/null
           df -h "$W" | tail -n 1
 
       - name: ONNX -> model.cpp (fp16, external weights accepted by the converter)
@@ -539,7 +538,6 @@ jobs:
           source "qairt/${QVER}/bin/envsetup.sh"
           cd out
           IN="$W/vision_final.onnx"
-          echo float32 > in_dtype.txt
           echo "convert input: $IN ($(stat -c%s "$IN") bytes) + external weights $(stat -c%s "$W/vision_encoder.onnx_data" 2>/dev/null || echo '?') bytes"
           df -h "$W" | tail -n 1
           ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 60
@@ -552,35 +550,98 @@ jobs:
           echo "freed ONNX files"
           df -h "$W" | tail -n 1
 
-      - name: Package serialized fp16 model (context binary must be prepared on device; no x86 v68 host stub in this toolkit)
+      - name: Print graph I/O tensor definitions from model.cpp
         run: |
           cd "$W/out"
-          ls -la model.cpp model.bin 2>&1
-          echo "--- first tensor hints in model.cpp ---"
-          grep -n -m 10 -E '"pixel_values"|"image_features"' model.cpp | cut -c1-160 || true
-          [ -s model.bin ] || { echo "MODEL_BIN_MISSING"; exit 1; }
-          mv -f model.bin qwen2vl_vision_fp16_model.bin
-          rm -f model.cpp model.so
-          sha256sum qwen2vl_vision_fp16_model.bin > qwen2vl_vision_fp16_model.sha256
-          cat qwen2vl_vision_fp16_model.sha256 | tee model_sha.log
+          python3 - <<'PY'
+          import mmap, os, re
+          W = os.environ['W']
+          def snip(mm, name):
+              i = mm.find(('"%s"' % name).encode())
+              if i < 0:
+                  return 'NOT FOUND', '?', '?'
+              seg = mm[i:i + 2500].decode('utf-8', 'replace')
+              dt = re.findall(r'dataType\s*=\s*(QNN_DATATYPE_\w+)', seg)
+              dims = re.findall(r'dims\s*=\s*\{[^}]*', seg)
+              tt = re.findall(r'type\s*=\s*(QNN_TENSOR_TYPE_\w+)', seg)
+              return (dt[0] if dt else '?'), (dims[0] if dims else '?'), (tt[0] if tt else '?')
+          res = {}
+          with open(os.path.join(W, 'out', 'model.cpp'), 'rb') as f:
+              mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+              for nm in ('pixel_values', 'image_features'):
+                  dt, dims, tt = snip(mm, nm)
+                  print('%s dataType=%s dims=%s type=%s' % (nm, dt, dims, tt), flush=True)
+                  res[nm] = dt
+              mm.close()
+          def dt_of(nm):
+              return 'float16' if 'FLOAT_16' in res.get(nm, '') else 'float32'
+          with open(os.path.join(W, 'out', 'io.txt'), 'w') as f:
+              f.write('input=%s\noutput=%s\n' % (dt_of('pixel_values'), dt_of('image_features')))
+          print(open(os.path.join(W, 'out', 'io.txt')).read(), flush=True)
+          PY
+
+      - name: Build aarch64-android model library (NDK) and collect runtime tools
+        run: |
+          cd "$W/out"
+          NDK="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then echo "NDK_NOT_FOUND"; ls /usr/local/lib/android/sdk 2>/dev/null || true; exit 1; fi
+          export ANDROID_NDK_ROOT="$NDK" ANDROID_NDK_HOME="$NDK" ANDROID_NDK="$NDK"
+          export PATH="$NDK:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          echo "NDK: $NDK"
+          head -n 4 "$NDK/source.properties" 2>/dev/null | tr '\n' ' '; echo
+          CXXSH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          [ -f "$CXXSH" ] || { echo "CXX_SHARED_NOT_FOUND: $CXXSH"; exit 1; }
+          source "../qairt/${QVER}/bin/envsetup.sh"
+          echo "QNN_SDK_ROOT=$QNN_SDK_ROOT"
+          ls -la model.cpp model.bin io.txt 2>&1
+          echo "--- qnn-model-lib-generator -t aarch64-android ---"
+          set +e
+          ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_vision -o . -t aarch64-android ) 2>&1 | tee modgen_android.log | tail -n 25
+          echo "generator rc=${PIPESTATUS[0]}"
+          set -e
+          SO=$(find "$W/out" -path '*aarch64-android*' -name 'libqwen2vl_vision.so' 2>/dev/null | head -n 1 || true)
+          if [ -z "$SO" ] || [ ! -s "$SO" ]; then
+            echo "generator produced no android lib; fallback manual NDK compile"
+            tail -n 25 modgen_android.log | cut -c1-200
+            CXXBIN=""
+            for c in aarch64-linux-android29-clang++ aarch64-linux-android24-clang++ aarch64-linux-android21-clang++; do
+              if [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$c" ]; then CXXBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$c"; break; fi
+            done
+            [ -n "$CXXBIN" ] || { echo "NDK_CXX_NOT_FOUND"; exit 1; }
+            WU=$(find "$QNN_SDK_ROOT" -name QnnWrapperUtils.hpp 2>/dev/null | head -n 1 || true)
+            echo "wrapper header: ${WU:-none} | compiler: $CXXBIN"
+            mkdir -p android
+            ( time "$CXXBIN" -shared -fPIC -O2 -std=c++17 -I"$QNN_SDK_ROOT/include/QNN" -I"$QNN_SDK_ROOT/include" ${WU:+-I"$(dirname "$WU")"} -I"$W/out/jni" model.cpp -o android/libqwen2vl_vision.so ) 2>&1 | tail -n 20
+            SO="$W/out/android/libqwen2vl_vision.so"
+          fi
+          [ -s "$SO" ] || { echo "ANDROID_MODEL_LIB_MISSING"; exit 1; }
+          echo "android model lib: $SO ($(stat -c%s "$SO") bytes)"
+          echo "--- NEEDED / exported model provider symbols ---"
+          readelf -d "$SO" | grep NEEDED | sed 's/^/  needed: /'
+          readelf --dyn-syms -W "$SO" | grep -o -E 'QnnModel_getGraphs|QnnModel_getGraphInfo|QnnModel_freeGraphInfo' | sort -u | sed 's/^/  export: /'
+          readelf --dyn-syms -W "$SO" | grep -q QnnModel_getGraphs || { echo "MODEL_PROVIDER_SYMBOL_MISSING"; exit 1; }
+          mkdir -p dist
+          cp "$SO" dist/libqwen2vl_vision.so
+          cp "$CXXSH" dist/libc++_shared.so
+          for t in qnn-net-run qnn-context-binary-generator; do
+            cp "../qairt/${QVER}/bin/aarch64-android/$t" "dist/$t"
+            echo "  $t: interp=$(readelf -l "dist/$t" | awk -F: '/interpreter/{print $2}' | tr -d ' ]' | cut -c1-30) needed=$(readelf -d "dist/$t" | awk -F'[][]' '/NEEDED/{printf "%s ", $2}')"
+          done
+          cp io.txt ref_input_fp32.raw ref_input_fp16.raw ref_output_fp32.raw simplify.log convert.log modgen_android.log dist/ 2>/dev/null || true
+          ls -la dist | sed 's/^/  /'
           df -h "$W" | tail -n 1
 
-      - name: Publish release
+      - name: Publish android model lib, tools and reference raws
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           cd "$W/out"
-          mkdir -p dist/sdk-android/lib
-          cp qwen2vl_vision_fp16_model.bin qwen2vl_vision_fp16_model.sha256 dist/
-          cp convert.log simplify.log model_sha.log dist/ 2>/dev/null || true
-          cp -r "../qairt/${QVER}/include" dist/sdk-android/
-          cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtp*.so "../qairt/${QVER}"/lib/aarch64-android/libQnnSystem.so dist/sdk-android/lib/ 2>/dev/null || true
-          cp "../qairt/${QVER}"/lib/hexagon-v68/unsigned/libQnnHtpV68Skel.so dist/sdk-android/lib/ 2>/dev/null || true
-          ls -la dist/sdk-android/lib
-          tar -czf dist/sdk-android.tar.gz -C dist sdk-android && rm -rf dist/sdk-android
-          ls -la dist
-          NOTES="Qwen2-VL-2B vision encoder as a serialized fp16 QNN model (onnx-community vision_encoder.onnx, converted with QAIRT ${QVER}; input pixel_values [${RAW},1176], output image_features [$((RAW/4)),1536]; grid 1x${GH}x${GW} baked, output verified against the original graph with onnxruntime). No context binary: this toolkit has no x86 v68 host stub, so graph prepare must happen on device with libQnnHtpV68Stub/libQnnHtpV68Skel (android libs + skel are in sdk-android.tar.gz)."
+          [ -s dist/libqwen2vl_vision.so ] || { echo "DIST_MODEL_LIB_MISSING"; exit 1; }
+          NOTES="Qwen2-VL-2B vision encoder, aarch64-android QNN model library libqwen2vl_vision.so (QAIRT ${QVER} converter, fp16; input pixel_values [${RAW},1176], output image_features [$((RAW/4)),1536]; grid 1x${GH}x${GW} baked, verified vs original graph). Context binary must be prepared on the v68 device with the 2.51 HTP runtime; tools/ (qnn-context-binary-generator, qnn-net-run) are the SDK's aarch64-android host tools. ref_* raws are the fixed reference input and the onnxruntime fp32 reference output."
           gh release create "$TAG" --repo "$REPO" --title "Qwen2-VL vision QNN v68 raw=${RAW} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
           gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           echo "published $TAG"
@@ -593,6 +654,7 @@ jobs:
           path: |
             ${{ env.W }}/out/simplify.log
             ${{ env.W }}/out/convert.log
-            ${{ env.W }}/out/model_sha.log
+            ${{ env.W }}/out/modgen_android.log
+            ${{ env.W }}/out/io.txt
           if-no-files-found: ignore
           retention-days: 14
