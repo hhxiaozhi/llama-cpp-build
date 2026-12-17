@@ -1,0 +1,36 @@
+name: Build llama.cpp aarch64
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslang-tools libvulkan-dev
+
+      - name: Clone llama.cpp
+        run: git clone --depth 1 https://github.com/ggml-org/llama.cpp
+
+      - name: Build (CPU + Vulkan)
+        run: |
+          cd llama.cpp
+          cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release -j "$(nproc)" --target llama-mtmd-cli llama-server llama-cli
+
+      - name: Package
+        run: |
+          mkdir -p out
+          cp -r llama.cpp/build/bin out/llama-bin
+          tar -czf llama-aarch64.tar.gz -C out llama-bin
+          ls -lh llama-aarch64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-aarch64
+          path: llama-aarch64.tar.gz
