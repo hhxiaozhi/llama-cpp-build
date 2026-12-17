@@ -604,12 +604,12 @@ jobs:
             readelf -d "$SO" 2>/dev/null | grep NEEDED | sed 's/^/  needed: /' || true
             if dynsyms "$SO" "$W/out/dynsyms_gen.txt"; then
               echo "--- generator lib dynamic symbols matching Qnn ---"
-              awk '{print $NF}' "$W/out/dynsyms_gen.txt" | grep -E '^(Qnn|qnn)' | sort -u | head -n 12 | sed 's/^/  gen: /'
+              { awk '{print $NF}' "$W/out/dynsyms_gen.txt" | grep -i -E '^qnn' | sort -u | head -n 20 | sed 's/^/  gen: /'; } || true
             else
               echo "could not read dynamic symbols of generator lib"
             fi
-            if ! grep -q 'QnnModel_getGraphs' "$W/out/dynsyms_gen.txt" 2>/dev/null; then
-              echo "generator lib lacks QnnModel_getGraphs -> manual NDK compile"
+            if ! grep -q 'QnnModel_composeGraphs' "$W/out/dynsyms_gen.txt" 2>/dev/null; then
+              echo "generator lib lacks QnnModel_composeGraphs -> manual NDK compile"
               SO=""
             fi
           else
@@ -629,16 +629,16 @@ jobs:
             ( time "$CXXBIN" -shared -fPIC -O2 -std=c++17 -fvisibility=default -I"$QNN_SDK_ROOT/include/QNN" -I"$QNN_SDK_ROOT/include" -I"$W/out/jni" ${WU:+-I"$(dirname "$WU")"} "$SRC" -o android/libqwen2vl_vision.so ) 2>&1 | tail -n 20
             SO="$W/out/android/libqwen2vl_vision.so"
             if dynsyms "$SO" "$W/out/dynsyms_manual.txt"; then
-              awk '{print $NF}' "$W/out/dynsyms_manual.txt" | grep -E '^(Qnn|qnn)' | sort -u | head -n 12 | sed 's/^/  manual: /'
+              { awk '{print $NF}' "$W/out/dynsyms_manual.txt" | grep -i -E '^qnn' | sort -u | head -n 20 | sed 's/^/  manual: /'; } || true
             fi
           fi
           [ -s "$SO" ] || { echo "ANDROID_MODEL_LIB_MISSING"; exit 1; }
           echo "final android model lib: $SO ($(stat -c%s "$SO") bytes)"
-          if dynsyms "$SO" "$W/out/dynsyms_final.txt" && grep -q 'QnnModel_getGraphs' "$W/out/dynsyms_final.txt"; then
+          if dynsyms "$SO" "$W/out/dynsyms_final.txt" && grep -q 'QnnModel_composeGraphs' "$W/out/dynsyms_final.txt"; then
             echo "MODEL_PROVIDER_OK"
           else
             echo "MODEL_PROVIDER_SYMBOL_MISSING"
-            awk '{print $NF}' "$W/out/dynsyms_final.txt" 2>/dev/null | grep -E '^(Qnn|qnn)' | sort -u | head -n 20 | sed 's/^/  symbol: /' || true
+            awk '{print $NF}' "$W/out/dynsyms_final.txt" 2>/dev/null | grep -i -E '^qnn' | sort -u | head -n 20 | sed 's/^/  symbol: /' || true
             exit 1
           fi
           mkdir -p dist
