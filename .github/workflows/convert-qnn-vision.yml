@@ -40,16 +40,14 @@ jobs:
           nproc; free -h; df -h / /mnt
           sudo mkdir -p "$W" && sudo chown "$USER" "$W"
 
-      - name: Install LLVM runtime libs (libc++1, libunwind) for the converter
+      - name: Install LLVM runtime libs for the converter
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libc++1 libc++abi1
-          # libunwind.so.1 由 LLVM 的 libunwind 包提供，包名后缀随运行机的 Ubuntu 版本变化
-          for p in libunwind-18 libunwind-17 libunwind-16 libunwind-15 libunwind-14; do
-            if sudo apt-get install -y -qq "$p"; then echo "installed $p"; break; fi
+          for p in libc++1 libc++abi1 libunwind-18 libunwind-17 libunwind-16 libunwind-15 libunwind-14 libstdc++6 libgcc-s1 zlib1g; do
+            if sudo apt-get install -y -qq "$p" >/dev/null 2>&1; then echo "installed $p"; else echo "not available: $p"; fi
           done
           echo "--- runtime libs now present ---"
-          ldconfig -p | grep -E 'libc\+\+\.so\.1|libc\+\+abi\.so\.1|libunwind\.so\.1' || true
+          ldconfig -p | grep -E 'libc\+\+\.so\.1|libc\+\+abi\.so\.1|libunwind\.so\.1' || echo "(none found)"
 
       - name: Download toolkit and ONNX (parallel, resumable)
         run: |
@@ -74,28 +72,41 @@ jobs:
           echo "zip=$z onnx=$o data=$d"
           [ "$z" -gt 1300000000 ] && [ "$o" -gt 10000 ] && [ "$d" -gt 2500000000 ] || { echo "download incomplete"; exit 1; }
 
-      - name: Unzip toolkit
+      - name: Unzip toolkit and drop unused platform dirs
         run: |
           cd "$W"
           unzip -q "v${QVER}.zip" && rm -f "v${QVER}.zip"
-          ls "qairt/${QVER}"
+          cd "qairt/${QVER}"
+          echo "--- lib platforms before cleanup ---"
+          ls lib | tr '\n' ' '; echo
+          for d in lib/*/; do
+            case "$d" in
+              lib/aarch64-android/|lib/x86_64-linux-clang/|lib/python/|lib/hexagon-*) ;;
+              *) rm -rf "$d" ;;
+            esac
+          done
+          rm -rf bin/windows* 2>/dev/null || true
+          echo "--- lib platforms after cleanup ---"
+          ls lib | tr '\n' ' '; echo
           echo "--- x86_64-linux-clang HTP libs ---"
-          ls "qairt/${QVER}/lib/x86_64-linux-clang" | grep -i -E 'htp|system|model' | tr '\n' ' ' || true
+          ls lib/x86_64-linux-clang | grep -i -E 'htp|system|model' | tr '\n' ' ' || true
           echo
           echo "--- aarch64-android v68 ---"
-          ls "qairt/${QVER}/lib/aarch64-android" | grep -i -E 'v68|libQnnHtp\.so|libQnnSystem\.so' | tr '\n' ' ' || true
+          ls lib/aarch64-android | grep -i -E 'v68|libQnnHtp\.so|libQnnSystem\.so' | tr '\n' ' ' || true
           echo
-          du -sh "qairt/${QVER}"
+          du -sh "$W/qairt/${QVER}"
+          df -h /mnt | tail -n 1
 
       - name: Verify converter shared-library deps (fail fast)
         run: |
           cd "$W/qairt/${QVER}"
-          MISSING=$( { find lib/python/qti/aisw -name '*.so*' -print0 2>/dev/null | xargs -0 -r ldd 2>/dev/null; \
-                        ldd bin/x86_64-linux-clang/qnn-context-binary-generator 2>/dev/null; } \
-                      | awk '/not found/{print $1}' | sort -u )
+          RAW_OUT=$( { find lib/python/qti/aisw -name '*.so*' -print0 2>/dev/null | xargs -0 -r ldd 2>/dev/null; \
+                       for b in qnn-context-binary-generator qnn-model-lib-generator qnn-net-run; do ldd "bin/x86_64-linux-clang/$b" 2>/dev/null; done; } )
+          echo "--- raw 'not found' lines (unique) ---"
+          printf '%s\n' "$RAW_OUT" | grep 'not found' | sed 's/^[[:space:]]*//' | sort -u | head -n 40 || true
+          MISSING=$( printf '%s\n' "$RAW_OUT" | awk '/not found/{print $1}' | sort -u )
           if [ -n "$MISSING" ]; then
-            echo "MISSING_SHARED_LIBS:"
-            echo "$MISSING"
+            printf '%s\n' "$MISSING" | sed 's/^/MISSING_LIB: /'
             exit 1
           fi
           echo "all converter shared-library deps present"
