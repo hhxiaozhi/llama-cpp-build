@@ -179,6 +179,7 @@ jobs:
 
           def fold_const(m):
               # constant region = nodes whose inputs are all small constants (big weights are never folded)
+              # If nodes are left alone here (their bodies reference data tensors); inline_ifs handles them
               g = m.graph
               small = {t.name for t in g.initializer if tbytes(t) < (1 << 20)}
               is_const = [False] * len(g.node)
@@ -187,7 +188,7 @@ jobs:
               while changed:
                   changed = False
                   for i, n in enumerate(g.node):
-                      if is_const[i]:
+                      if is_const[i] or n.op_type == 'If':
                           continue
                       if all((inp == '' or inp in ct) for inp in n.input):
                           is_const[i] = True
@@ -335,9 +336,9 @@ jobs:
                       _collect_defs(br, defs)
                       mp = {}
                       for i, nm in enumerate(br.input):
-                          mp[nm] = n.input[1 + i]
+                          mp[nm] = n.input[1 + i] if 1 + i < len(n.input) else nm
                       for i, nm in enumerate(br.output):
-                          mp[nm] = n.output[i]
+                          mp[nm] = n.output[i] if i < len(n.output) else nm
                       _rename(br, mp, tag, defs)
                       lifted.extend(br.initializer)
                       keep.extend(br.node)
@@ -503,7 +504,7 @@ jobs:
           ls -la "$W"/*.onnx* 2>/dev/null
           df -h "$W" | tail -n 1
 
-      - name: Precheck: converter op registry + tiny tests for external data / fp16 weights
+      - name: Precheck converter op registry and tiny tests for external data and fp16 weights
         run: |
           cd "$W/qairt/${QVER}"
           source bin/envsetup.sh
@@ -593,30 +594,31 @@ jobs:
           cd "$W"
           source "qairt/${QVER}/bin/envsetup.sh"
           cd out
+          cat > pack_fp16.py <<'PY'
+          import os, onnx
+          os.chdir(os.environ['W'])
+          from onnxruntime.transformers.onnx_model import OnnxModel
+          m = onnx.load('vision_final.onnx')
+          om = OnnxModel(m)
+          try:
+              om.convert_float_to_float16(use_symbolic_shape_inference=False, keep_io_types=False, disable_shape_infer=True, force_fp16_initializers=True)
+          except TypeError as e:
+              print('kw fallback:', e)
+              om.convert_float_to_float16(keep_io_types=False)
+          om.topological_sort()
+          om.save_model_to_file('vision_fp16.onnx', use_external_data_format=False)
+          print('packed vision_fp16.onnx', os.path.getsize('vision_fp16.onnx'), 'bytes')
+          PY
           IN="$W/vision_final.onnx"
           echo float32 > in_dtype.txt
           if ! grep -q SUPPORTED ext_test.txt; then
             if grep -q SUPPORTED fp16_test.txt; then
               echo "external-data ONNX not supported by this converter -> packing fp16 single file"
               df -h "$W" | tail -n 1
-              "$W/simenv/bin/python" - <<'PY' 2>&1 | tee pack.log
-              import os, onnx
-              os.chdir(os.environ['W'])
-              from onnxruntime.transformers.onnx_model import OnnxModel
-              m = onnx.load('vision_final.onnx')
-              om = OnnxModel(m)
-              try:
-                  om.convert_float_to_float16(use_symbolic_shape_inference=False, keep_io_types=False, disable_shape_infer=True, force_fp16_initializers=True)
-              except TypeError as e:
-                  print('kw fallback:', e)
-                  om.convert_float_to_float16(keep_io_types=False)
-              om.topological_sort()
-              om.save_model_to_file('vision_fp16.onnx', use_external_data_format=False)
-              print('packed vision_fp16.onnx', os.path.getsize('vision_fp16.onnx'), 'bytes')
-              PY
+              "$W/simenv/bin/python" pack_fp16.py 2>&1 | tee pack.log
               IN="$W/vision_fp16.onnx"
               echo float16 > in_dtype.txt
-              rm -f "$W"/vision_*.onnx "$W"/vision_*.onnx.data
+              rm -f "$W/vision_final.onnx" "$W/vision_encoder.onnx_data" "$W/vision_sim.onnx.data"
             else
               echo "NEITHER external-data weights nor fp16 initializers are accepted by this converter"
               exit 1
