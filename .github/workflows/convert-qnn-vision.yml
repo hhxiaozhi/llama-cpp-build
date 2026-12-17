@@ -549,15 +549,21 @@ jobs:
           export ADSP_LIBRARY_PATH="$QNN_SDK_ROOT/lib/x86_64-linux-clang"
           echo "QNN_SDK_ROOT=$QNN_SDK_ROOT"
           echo "ADSP_LIBRARY_PATH=$ADSP_LIBRARY_PATH"
-          echo "--- v68 stubs in the SDK ---"
-          find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | sed 's/^/  /'
-          STUB="$ADSP_LIBRARY_PATH/libQnnHtpV68Stub.so"
-          if [ ! -f "$STUB" ]; then
-            STUB=$(find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | grep 'x86_64-linux-clang' | head -n 1)
-            [ -n "$STUB" ] || STUB=$(find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | head -n 1)
+          echo "--- all v68 stubs in the SDK ---"
+          find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Stub.so' 2>/dev/null | sed 's/^/  /' || true
+          echo "--- all v68 skels in the SDK ---"
+          find "$QNN_SDK_ROOT/lib" -name 'libQnnHtpV68Skel.so' 2>/dev/null | sed 's/^/  /' || true
+          STUB=""
+          if [ -f "$ADSP_LIBRARY_PATH/libQnnHtpV68Stub.so" ]; then
+            STUB="$ADSP_LIBRARY_PATH/libQnnHtpV68Stub.so"
+          else
+            STUB=$(find "$QNN_SDK_ROOT/lib/x86_64-linux-clang" -name 'libQnnHtpV68Stub.so' 2>/dev/null | head -n 1 || true)
           fi
-          echo "v68 stub: ${STUB:-NOT FOUND}"
-          [ -n "$STUB" ] && [ -f "$STUB" ] || { echo "V68_STUB_MISSING"; exit 1; }
+          echo "v68 stub: ${STUB:-NOT FOUND in x86_64-linux-clang}"
+          if [ -z "$STUB" ]; then
+            echo "V68_STUB_MISSING"
+            exit 1
+          fi
           cp -f "$STUB" ./libQnnHtpV68Stub.so
           export STUB
           ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_vision -o . -t x86_64-linux-clang ) 2>&1 | tee modgen.log | tail -n 20
