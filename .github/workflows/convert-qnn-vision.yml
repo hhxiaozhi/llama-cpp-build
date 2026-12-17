@@ -40,12 +40,16 @@ jobs:
           nproc; free -h; df -h / /mnt
           sudo mkdir -p "$W" && sudo chown "$USER" "$W"
 
-      - name: Install LLVM C++ runtime (libc++1) for the converter
+      - name: Install LLVM runtime libs (libc++1, libunwind) for the converter
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libc++1 libc++abi1 || sudo apt-get install -y -qq libc++1-18 libc++abi1-18 || true
-          echo "--- libc++ on the runner ---"
-          ldconfig -p | grep -i -E 'libc\+\+\.so\.1' || true
+          sudo apt-get install -y -qq libc++1 libc++abi1
+          # libunwind.so.1 由 LLVM 的 libunwind 包提供，包名后缀随运行机的 Ubuntu 版本变化
+          for p in libunwind-18 libunwind-17 libunwind-16 libunwind-15 libunwind-14; do
+            if sudo apt-get install -y -qq "$p"; then echo "installed $p"; break; fi
+          done
+          echo "--- runtime libs now present ---"
+          ldconfig -p | grep -E 'libc\+\+\.so\.1|libc\+\+abi\.so\.1|libunwind\.so\.1' || true
 
       - name: Download toolkit and ONNX (parallel, resumable)
         run: |
@@ -82,6 +86,19 @@ jobs:
           ls "qairt/${QVER}/lib/aarch64-android" | grep -i -E 'v68|libQnnHtp\.so|libQnnSystem\.so' | tr '\n' ' ' || true
           echo
           du -sh "qairt/${QVER}"
+
+      - name: Verify converter shared-library deps (fail fast)
+        run: |
+          cd "$W/qairt/${QVER}"
+          MISSING=$( { find lib/python/qti/aisw -name '*.so*' -print0 2>/dev/null | xargs -0 -r ldd 2>/dev/null; \
+                        ldd bin/x86_64-linux-clang/qnn-context-binary-generator 2>/dev/null; } \
+                      | awk '/not found/{print $1}' | sort -u )
+          if [ -n "$MISSING" ]; then
+            echo "MISSING_SHARED_LIBS:"
+            echo "$MISSING"
+            exit 1
+          fi
+          echo "all converter shared-library deps present"
 
       - name: Linux dependencies for the toolkit
         run: |
@@ -162,15 +179,21 @@ jobs:
           onnx.save(m, 'vision_fixed.onnx')
           print('saved vision_fixed.onnx', os.path.getsize('vision_fixed.onnx'), 'bytes (weights remain in vision_encoder.onnx_data)')
           PY
+          ls -la "$W"/*.onnx*
 
       - name: ONNX -> model.cpp (fp16)
         run: |
           cd "$W"
           source "qairt/${QVER}/bin/envsetup.sh"
           mkdir -p out && cd out
-          ( time qnn-onnx-converter --input_network ../vision_fixed.onnx --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 60
+          df -h /mnt | tail -n 1
+          ( time qnn-onnx-converter --input_network ../vision_fixed.onnx --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 80
           ls -la
-          grep -i -E 'unsupported|not supported|error' convert.log | head -n 20 || true
+          echo "--- converter warnings/errors ---"
+          grep -i -E 'unsupported|not supported|error|warn' convert.log | head -n 30 || true
+          df -h /mnt | tail -n 1
+          rm -f ../vision_encoder.onnx_data
+          echo "freed vision_encoder.onnx_data"
 
       - name: Model library + context binary (v68)
         run: |
