@@ -195,8 +195,6 @@ jobs:
               return n * isz
 
           def fold_const(m):
-              # constant region = nodes whose inputs are all small constants (big weights are never folded)
-              # If nodes are left alone here (their bodies reference data tensors); inline_ifs handles them
               g = m.graph
               small = {t.name for t in g.initializer if tbytes(t) < (1 << 20)}
               is_const = [False] * len(g.node)
@@ -255,7 +253,6 @@ jobs:
               return nc
 
           def fold_shapes(m):
-              # Shape(X) with a statically known X becomes a constant
               g = m.graph
               try:
                   inf = onnx.shape_inference.infer_shapes(m)
@@ -339,7 +336,6 @@ jobs:
               walk(gr)
 
           def inline_ifs(m):
-              # If with a constant condition -> splice the taken branch into the graph
               g = m.graph
               inits = {t.name: t for t in g.initializer}
               keep, lifted = [], []
@@ -362,7 +358,6 @@ jobs:
                       lifted.extend(br.initializer)
                       keep.extend(br.node)
                       cnt += 1
-                      print('  inlined %s (cond=%s, %d body nodes)' % (n.name, cond, len(br.node)), flush=True)
                   else:
                       keep.append(n)
               if cnt:
@@ -409,7 +404,6 @@ jobs:
                       print('  REMAIN %s x%d: %s' % (op, c, info), flush=True)
               return left
 
-          # ---- A. bake grid + static shapes ----
           m = onnx.load('vision_encoder.onnx', load_external_data=False)
           g = m.graph
           print('original: nodes %d | inits %d | inputs %s | opset %s | ir %d' % (
@@ -440,14 +434,12 @@ jobs:
           print('baked %s=%s | %s dims %s' % (gname, arr.tolist(), pname, want), flush=True)
           onnx.save(m, 'vision_baked.onnx')
 
-          # ---- B. data-dependency constant folding (Loop/Sequence region) ----
           a = fold_const(m)
           opc = collections.Counter(n.op_type for n in g.node)
           print('after const fold: nodes %d | inits %d | ops: %s' % (len(g.node), len(g.initializer), opc.most_common()), flush=True)
           check_dangling(g)
           onnx.save(m, 'vision_folded.onnx')
 
-          # ---- C. onnxsim (own venv, optional) ----
           VENV_PY = os.path.join(os.environ['W'], 'simenv', 'bin', 'python')
           SIM_CODE = r'''
           import os, time, onnx, onnxsim
@@ -475,7 +467,6 @@ jobs:
                   and os.path.getsize('vision_sim.onnx.data') > 2e9
               print('onnxsim result usable: %s' % sim_ok, flush=True)
 
-          # ---- D. sweep: shapes -> constants -> inline If, until stable ----
           m2 = onnx.load('vision_sim.onnx' if sim_ok else 'vision_folded.onnx', load_external_data=False)
           g2 = m2.graph
           del g2.value_info[:]
@@ -497,7 +488,6 @@ jobs:
           print('final ops: %s' % ', '.join('%s=%d' % kv for kv in opc.most_common()), flush=True)
           print('saved vision_final.onnx %d bytes (weights external)' % os.path.getsize('vision_final.onnx'))
 
-          # ---- E. verify baked (Loop/Sequence/If intact) vs final; save reference input/output raws ----
           x = np.random.default_rng(0).standard_normal((N, 1176)).astype(np.float32)
           s1 = ort.InferenceSession('vision_baked.onnx', so, providers=['CPUExecutionProvider'])
           t0 = time.time()
@@ -519,7 +509,6 @@ jobs:
           print('reference raws saved: ref_input_fp32.raw, ref_input_fp16.raw, ref_output_fp32.raw', flush=True)
           print('SURGERY_OK', flush=True)
 
-          # ---- cleanup ----
           if sim_ok:
               for f in ('vision_encoder.onnx_data', 'vision_encoder.onnx', 'vision_baked.onnx', 'vision_folded.onnx', 'vision_sim.onnx'):
                   if os.path.exists(f):
@@ -559,18 +548,18 @@ jobs:
           def snip(mm, name):
               i = mm.find(('"%s"' % name).encode())
               if i < 0:
-                  return 'NOT FOUND', '?', '?'
+                  return '?', '?', '?'
               seg = mm[i:i + 2500].decode('utf-8', 'replace')
               dt = re.findall(r'dataType\s*=\s*(QNN_DATATYPE_\w+)', seg)
-              dims = re.findall(r'dims\s*=\s*\{[^}]*', seg)
               tt = re.findall(r'type\s*=\s*(QNN_TENSOR_TYPE_\w+)', seg)
-              return (dt[0] if dt else '?'), (dims[0] if dims else '?'), (tt[0] if tt else '?')
+              rk = re.findall(r'rank\s*=\s*(\d+)', seg)
+              return (dt[0] if dt else '?'), ('rank=' + rk[0] if rk else '?'), (tt[0] if tt else '?')
           res = {}
           with open(os.path.join(W, 'out', 'model.cpp'), 'rb') as f:
               mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
               for nm in ('pixel_values', 'image_features'):
-                  dt, dims, tt = snip(mm, nm)
-                  print('%s dataType=%s dims=%s type=%s' % (nm, dt, dims, tt), flush=True)
+                  dt, rk, tt = snip(mm, nm)
+                  print('%s dataType=%s %s type=%s' % (nm, dt, rk, tt), flush=True)
                   res[nm] = dt
               mm.close()
           def dt_of(nm):
@@ -591,41 +580,70 @@ jobs:
           export ANDROID_NDK_ROOT="$NDK" ANDROID_NDK_HOME="$NDK" ANDROID_NDK="$NDK"
           export PATH="$NDK:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           echo "NDK: $NDK"
-          head -n 4 "$NDK/source.properties" 2>/dev/null | tr '\n' ' '; echo
           CXXSH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
           [ -f "$CXXSH" ] || { echo "CXX_SHARED_NOT_FOUND: $CXXSH"; exit 1; }
           source "../qairt/${QVER}/bin/envsetup.sh"
           echo "QNN_SDK_ROOT=$QNN_SDK_ROOT"
-          ls -la model.cpp model.bin io.txt 2>&1
+          for t in qnn-net-run qnn-context-binary-generator; do
+            [ -x "../qairt/${QVER}/bin/aarch64-android/$t" ] || { echo "TOOLS_MISSING $t"; exit 1; }
+          done
           echo "--- qnn-model-lib-generator -t aarch64-android ---"
           set +e
           ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_vision -o . -t aarch64-android ) 2>&1 | tee modgen_android.log | tail -n 25
           echo "generator rc=${PIPESTATUS[0]}"
           set -e
+          dynsyms() {
+            : > "$2"
+            objdump -T "$1" >> "$2" 2>/dev/null || true
+            if [ ! -s "$2" ]; then readelf --dyn-syms --use-dynamic -W "$1" >> "$2" 2>/dev/null || true; fi
+            [ -s "$2" ]
+          }
           SO=$(find "$W/out" -path '*aarch64-android*' -name 'libqwen2vl_vision.so' 2>/dev/null | head -n 1 || true)
-          if [ -z "$SO" ] || [ ! -s "$SO" ]; then
+          if [ -n "$SO" ] && [ -s "$SO" ]; then
+            echo "generator android model lib: $SO ($(stat -c%s "$SO") bytes)"
+            readelf -d "$SO" 2>/dev/null | grep NEEDED | sed 's/^/  needed: /' || true
+            if dynsyms "$SO" "$W/out/dynsyms_gen.txt"; then
+              echo "--- generator lib dynamic symbols matching Qnn ---"
+              awk '{print $NF}' "$W/out/dynsyms_gen.txt" | grep -E '^(Qnn|qnn)' | sort -u | head -n 12 | sed 's/^/  gen: /'
+            else
+              echo "could not read dynamic symbols of generator lib"
+            fi
+            if ! grep -q 'QnnModel_getGraphs' "$W/out/dynsyms_gen.txt" 2>/dev/null; then
+              echo "generator lib lacks QnnModel_getGraphs -> manual NDK compile"
+              SO=""
+            fi
+          else
             echo "generator produced no android lib; fallback manual NDK compile"
-            tail -n 25 modgen_android.log | cut -c1-200
+            tail -n 25 modgen_android.log | cut -c1-200 || true
+          fi
+          if [ -z "$SO" ]; then
             CXXBIN=""
             for c in aarch64-linux-android29-clang++ aarch64-linux-android24-clang++ aarch64-linux-android21-clang++; do
               if [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$c" ]; then CXXBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$c"; break; fi
             done
             [ -n "$CXXBIN" ] || { echo "NDK_CXX_NOT_FOUND"; exit 1; }
+            SRC="$W/out/jni/model.cpp"; [ -f "$SRC" ] || SRC="$W/out/model.cpp"
             WU=$(find "$QNN_SDK_ROOT" -name QnnWrapperUtils.hpp 2>/dev/null | head -n 1 || true)
-            echo "wrapper header: ${WU:-none} | compiler: $CXXBIN"
+            echo "manual compile: src=$SRC wrapper=${WU:-none} compiler=$CXXBIN"
             mkdir -p android
-            ( time "$CXXBIN" -shared -fPIC -O2 -std=c++17 -I"$QNN_SDK_ROOT/include/QNN" -I"$QNN_SDK_ROOT/include" ${WU:+-I"$(dirname "$WU")"} -I"$W/out/jni" model.cpp -o android/libqwen2vl_vision.so ) 2>&1 | tail -n 20
+            ( time "$CXXBIN" -shared -fPIC -O2 -std=c++17 -fvisibility=default -I"$QNN_SDK_ROOT/include/QNN" -I"$QNN_SDK_ROOT/include" -I"$W/out/jni" ${WU:+-I"$(dirname "$WU")"} "$SRC" -o android/libqwen2vl_vision.so ) 2>&1 | tail -n 20
             SO="$W/out/android/libqwen2vl_vision.so"
+            if dynsyms "$SO" "$W/out/dynsyms_manual.txt"; then
+              awk '{print $NF}' "$W/out/dynsyms_manual.txt" | grep -E '^(Qnn|qnn)' | sort -u | head -n 12 | sed 's/^/  manual: /'
+            fi
           fi
           [ -s "$SO" ] || { echo "ANDROID_MODEL_LIB_MISSING"; exit 1; }
-          echo "android model lib: $SO ($(stat -c%s "$SO") bytes)"
-          echo "--- NEEDED / exported model provider symbols ---"
-          readelf -d "$SO" | grep NEEDED | sed 's/^/  needed: /'
-          readelf --dyn-syms -W "$SO" | grep -o -E 'QnnModel_getGraphs|QnnModel_getGraphInfo|QnnModel_freeGraphInfo' | sort -u | sed 's/^/  export: /'
-          readelf --dyn-syms -W "$SO" | grep -q QnnModel_getGraphs || { echo "MODEL_PROVIDER_SYMBOL_MISSING"; exit 1; }
+          echo "final android model lib: $SO ($(stat -c%s "$SO") bytes)"
+          if dynsyms "$SO" "$W/out/dynsyms_final.txt" && grep -q 'QnnModel_getGraphs' "$W/out/dynsyms_final.txt"; then
+            echo "MODEL_PROVIDER_OK"
+          else
+            echo "MODEL_PROVIDER_SYMBOL_MISSING"
+            awk '{print $NF}' "$W/out/dynsyms_final.txt" 2>/dev/null | grep -E '^(Qnn|qnn)' | sort -u | head -n 20 | sed 's/^/  symbol: /' || true
+            exit 1
+          fi
           mkdir -p dist
           cp "$SO" dist/libqwen2vl_vision.so
-          cp "$CXXSH" dist/libc++_shared.so
+          cp "$CXXSH" dist/libc++_shared.so"
           for t in qnn-net-run qnn-context-binary-generator; do
             cp "../qairt/${QVER}/bin/aarch64-android/$t" "dist/$t"
             echo "  $t: interp=$(readelf -l "dist/$t" | awk -F: '/interpreter/{print $2}' | tr -d ' ]' | cut -c1-30) needed=$(readelf -d "dist/$t" | awk -F'[][]' '/NEEDED/{printf "%s ", $2}')"
@@ -656,5 +674,6 @@ jobs:
             ${{ env.W }}/out/convert.log
             ${{ env.W }}/out/modgen_android.log
             ${{ env.W }}/out/io.txt
+            ${{ env.W }}/out/dynsyms_final.txt
           if-no-files-found: ignore
           retention-days: 14
