@@ -643,7 +643,7 @@ jobs:
           fi
           mkdir -p dist
           cp "$SO" dist/libqwen2vl_vision.so
-          cp "$CXXSH" dist/libc++_shared.so"
+          cp "$CXXSH" dist/libc++_shared.so
           for t in qnn-net-run qnn-context-binary-generator; do
             cp "../qairt/${QVER}/bin/aarch64-android/$t" "dist/$t"
             echo "  $t: interp=$(readelf -l "dist/$t" | awk -F: '/interpreter/{print $2}' | tr -d ' ]' | cut -c1-30) needed=$(readelf -d "dist/$t" | awk -F'[][]' '/NEEDED/{printf "%s ", $2}')"
