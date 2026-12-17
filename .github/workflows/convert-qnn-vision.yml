@@ -102,6 +102,9 @@ jobs:
           echo "--- x86_64-linux-clang HTP libs ---"
           ls lib/x86_64-linux-clang | grep -i -E 'htp|system|model' | tr '\n' ' ' || true
           echo
+          echo "--- x86_64-linux-clang v68 ---"
+          ls lib/x86_64-linux-clang | grep -i 'v68' | tr '\n' ' ' || true
+          echo
           echo "--- aarch64-android v68 ---"
           ls lib/aarch64-android | grep -i -E 'v68|libQnnHtp\.so|libQnnSystem\.so' | tr '\n' ' ' || true
           echo
@@ -154,10 +157,12 @@ jobs:
           cd "$W"
           mkdir -p out
           df -h "$W" | tail -n 1
-          python3 -m venv "$W/simenv"
-          "$W/simenv/bin/pip" install -q --upgrade pip 2>&1 | tail -n 1
-          "$W/simenv/bin/pip" install -q onnxsim "onnxruntime>=1.17" 2>&1 | tail -n 2
-          "$W/simenv/bin/python" -c "import onnxsim, onnx, onnxruntime; print('SIMENV_OK onnx', onnx.__version__, '| ort', onnxruntime.__version__)" || { echo "SIMENV_FAILED"; exit 1; }
+          if [ "${USE_SIM}" = "true" ]; then
+            python3 -m venv "$W/simenv"
+            "$W/simenv/bin/pip" install -q --upgrade pip 2>&1 | tail -n 1
+            "$W/simenv/bin/pip" install -q onnxsim "onnxruntime>=1.17" 2>&1 | tail -n 2
+            "$W/simenv/bin/python" -c "import onnxsim, onnx, onnxruntime; print('SIMENV_OK onnx', onnx.__version__, '| ort', onnxruntime.__version__)" || { echo "SIMENV_FAILED"; exit 1; }
+          fi
           python3 - <<'PY' 2>&1 | tee out/simplify.log
           import os, sys, time, copy, collections, subprocess
           import numpy as np
@@ -518,135 +523,23 @@ jobs:
           ls -la "$W"/*.onnx* 2>/dev/null
           df -h "$W" | tail -n 1
 
-      - name: Precheck converter op registry and tiny tests for external data and fp16 weights
-        run: |
-          cd "$W/qairt/${QVER}"
-          source bin/envsetup.sh
-          export PYTHONPATH="$PWD/lib/python:${PYTHONPATH:-}"
-          cd "$W/out"
-          python3 - <<'PY' 2>&1 | tee precheck.txt
-          import os, re, subprocess, sys, collections, importlib, pkgutil
-          import numpy as np
-          import onnx
-          from onnx import helper, numpy_helper, TensorProto
-          W = os.environ['W']
-          # --- registry introspection ---
-          try:
-              import qti.aisw.converters.onnx as ox
-              ok = err = 0
-              for m in pkgutil.walk_packages(ox.__path__, 'qti.aisw.converters.onnx.'):
-                  try:
-                      importlib.import_module(m.name); ok += 1
-                  except Exception:
-                      err += 1
-              regs = {}
-              for modname, mod in list(sys.modules.items()):
-                  if not modname.startswith('qti.aisw') or mod is None:
-                      continue
-                  for k, v in vars(mod).items():
-                      if isinstance(v, dict) and len(v) >= 20:
-                          regs[(modname, k)] = v
-              print('op modules imported %d, failed %d | candidate registries: %s' % (
-                  ok, err, [(modname.split('.')[-1], k, len(v)) for (modname, k), v in regs.items()]))
-              sup = set()
-              for (modname, k), v in regs.items():
-                  for key in v:
-                      if isinstance(key, str):
-                          sup.add(key)
-                      elif isinstance(key, (tuple, list)):
-                          sup.update(str(x) for x in key)
-              g = onnx.load(W + '/vision_final.onnx', load_external_data=False).graph
-              ops = collections.Counter(n.op_type for n in g.node)
-              if sup:
-                  uns = sorted(op for op in ops if not any(s == op or s == 'onnx_' + op for s in sup))
-                  print('UNSUPPORTED_OPS:', uns if uns else '(none found by registry introspection)')
-              else:
-                  print('REGISTRY_NOT_FOUND (introspection inconclusive)')
-          except Exception as e:
-              print('registry introspection failed: %s %s' % (type(e).__name__, str(e)[:200]))
-          # --- tiny converter tests ---
-          os.makedirs('tiny', exist_ok=True)
-          os.chdir('tiny')
-          F16 = ['3c00', '4000', '4200', '4400', '4500', '4600', '4700', '4800', '4880', '4900', '4980', '4a00']
-          def build(fp16, external, name):
-              Wt = (np.arange(12, dtype=np.float32) + 1).reshape(4, 3).astype(np.float16 if fp16 else np.float32)
-              bt = (np.arange(4, dtype=np.float32) + 1).astype(np.float16 if fp16 else np.float32)
-              et = TensorProto.FLOAT16 if fp16 else TensorProto.FLOAT
-              node = helper.make_node('Gemm', ['x', 'W', 'b'], ['y'], transB=1)
-              g = helper.make_graph([node], 'tiny', [helper.make_tensor_value_info('x', et, [1, 3])],
-                                    [helper.make_tensor_value_info('y', et, [1, 4])],
-                                    [numpy_helper.from_array(Wt, 'W'), numpy_helper.from_array(bt, 'b')])
-              mm = helper.make_model(g, opset_imports=[helper.make_opsetid('', 14)])
-              mm.ir_version = 7
-              p = name + '.onnx'
-              if external:
-                  onnx.save_model(mm, p, save_as_external_data=True, location=name + '.onnx.data', size_threshold=0)
-              else:
-                  onnx.save_model(mm, p)
-              return p
-          def test(fp16, external, name):
-              p = build(fp16, external, name)
-              cpp = name + '.cpp'
-              r = subprocess.run(['qnn-onnx-converter', '--input_network', p, '--output_path', cpp, '--float_bitwidth', '16'],
-                                 capture_output=True, text=True)
-              txt = open(cpp, errors='replace').read() if os.path.exists(cpp) else ''
-              hits = sum(1 for h in F16 if re.search(r'0x0*' + h + r'\b', txt, re.I))
-              okk = r.returncode == 0 and hits >= 10
-              print('%s: %s (rc=%d, cpp %d bytes, fp16 weight words found %d/12)' % (name, 'SUPPORTED' if okk else 'UNSUPPORTED', r.returncode, len(txt), hits))
-              if not okk:
-                  print('  stderr tail:', r.stderr[-700:].replace('\n', ' | '))
-              return okk
-          e = test(False, True, 'tiny_ext')
-          f = test(True, False, 'tiny_fp16')
-          open('../ext_test.txt', 'w').write('SUPPORTED' if e else 'UNSUPPORTED')
-          open('../fp16_test.txt', 'w').write('SUPPORTED' if f else 'UNSUPPORTED')
-          print('EXTERNAL_DATA_TEST: %s | FP16_INIT_TEST: %s' % ('SUPPORTED' if e else 'UNSUPPORTED', 'SUPPORTED' if f else 'UNSUPPORTED'), flush=True)
-          PY
-
-      - name: ONNX -> model.cpp (fp16)
+      - name: ONNX -> model.cpp (fp16, external weights accepted by the converter)
         run: |
           cd "$W"
           source "qairt/${QVER}/bin/envsetup.sh"
           cd out
-          cat > pack_fp16.py <<'PY'
-          import os, onnx
-          os.chdir(os.environ['W'])
-          from onnxruntime.transformers.onnx_model import OnnxModel
-          m = onnx.load('vision_final.onnx')
-          om = OnnxModel(m)
-          try:
-              om.convert_float_to_float16(use_symbolic_shape_inference=False, keep_io_types=False, disable_shape_infer=True, force_fp16_initializers=True)
-          except TypeError as e:
-              print('kw fallback:', e)
-              om.convert_float_to_float16(keep_io_types=False)
-          om.topological_sort()
-          om.save_model_to_file('vision_fp16.onnx', use_external_data_format=False)
-          print('packed vision_fp16.onnx', os.path.getsize('vision_fp16.onnx'), 'bytes')
-          PY
           IN="$W/vision_final.onnx"
           echo float32 > in_dtype.txt
-          if ! grep -q SUPPORTED ext_test.txt; then
-            if grep -q SUPPORTED fp16_test.txt; then
-              echo "external-data ONNX not supported by this converter -> packing fp16 single file"
-              df -h "$W" | tail -n 1
-              "$W/simenv/bin/python" pack_fp16.py 2>&1 | tee pack.log
-              IN="$W/vision_fp16.onnx"
-              echo float16 > in_dtype.txt
-              rm -f "$W/vision_final.onnx" "$W/vision_encoder.onnx_data" "$W/vision_sim.onnx.data"
-            else
-              echo "NEITHER external-data weights nor fp16 initializers are accepted by this converter"
-              exit 1
-            fi
-          fi
-          echo "convert input: $IN ($(stat -c%s "$IN") bytes)"
+          echo "convert input: $IN ($(stat -c%s "$IN") bytes) + external weights $(stat -c%s "$W/vision_final.onnx.data") bytes"
           df -h "$W" | tail -n 1
           ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 60
-          ls -la model.cpp
-          echo "--- converter warnings/errors ---"
-          grep -i -E 'No translation|unsupported|not supported|error' convert.log | head -n 30 || true
+          ls -la model.cpp model.bin 2>&1
+          echo "--- converter error lines (excluding known benign GEMM->FC notes) ---"
+          grep -i -E 'No translation|error|traceback|fail' convert.log | grep -v 'GEMM operation is not supported in the general case' | head -n 30 || true
+          [ -s model.cpp ] && [ -s model.bin ] || { echo "CONVERTER_OUTPUT_MISSING"; exit 1; }
           rm -f "$W"/vision_*.onnx "$W"/vision_*.onnx.data
-          rm -rf "$W/simenv"
-          echo "freed ONNX files and venv"
+          if [ -d "$W/simenv" ]; then rm -rf "$W/simenv"; fi
+          echo "freed ONNX files"
           df -h "$W" | tail -n 1
 
       - name: Model library + context binary (v68)
@@ -655,29 +548,31 @@ jobs:
           source "../qairt/${QVER}/bin/envsetup.sh"
           export ADSP_LIBRARY_PATH="$QNN_SDK_ROOT/lib/x86_64-linux-clang"
           echo "ADSP_LIBRARY_PATH=$ADSP_LIBRARY_PATH"
-          ( time qnn-model-lib-generator -c model.cpp -b model.so -o . ) 2>&1 | tee modgen.log | tail -n 15
-          ls -la model.so
-          rm -f model.cpp
-          echo "freed model.cpp"
+          ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_vision -o . -t x86_64-linux-clang ) 2>&1 | tee modgen.log | tail -n 20
+          SO=$(find "$W/out" -name 'libqwen2vl_vision.so' | head -n 1)
+          if [ -z "$SO" ] || [ ! -s "$SO" ]; then echo "MODEL_LIB_MISSING"; tail -n 20 modgen.log; exit 1; fi
+          echo "model lib: $SO ($(stat -c%s "$SO") bytes)"
+          rm -f model.cpp model.bin
+          echo "freed model.cpp and model.bin"
           df -h "$W" | tail -n 1
           python3 - <<'PY'
           import numpy as np, os, json
           N = int(os.environ['RAW'])
-          dt = np.float16 if 'float16' in open('in_dtype.txt').read() else np.float32
           rng = np.random.default_rng(0)
-          (rng.standard_normal((N, 1176)) * 0.05).astype(dt).tofile('pixel_values.raw')
+          (rng.standard_normal((N, 1176)) * 0.05).astype(np.float32).tofile('pixel_values.raw')
           with open('input_list.yaml', 'w') as f:
               f.write('input_list:\n  - pixel_values: %s/out/pixel_values.raw\n' % os.environ['W'])
           json.dump({"backend_extensions": {"shared_library_path": "libQnnHtpV68Stub.so",
                                              "config_file_path": "htp_ext_config.json"}},
                     open('backend_config.json', 'w'), indent=2)
           json.dump({}, open('htp_ext_config.json', 'w'))
-          print('input dtype', np.dtype(dt).name, '|', open('input_list.yaml').read(), open('backend_config.json').read())
+          print('input dtype float32 |', open('input_list.yaml').read(), open('backend_config.json').read())
           PY
-          ( time qnn-context-binary-generator --backend libQnnHtp.so --model_file model.so --input_list input_list.yaml --binary_file qwen2vl_vision_v68.bin --output_dir bin --config_file backend_config.json ) 2>&1 | tee ctxgen.log | tail -n 40
+          ( time qnn-context-binary-generator --backend libQnnHtp.so --model_file "$SO" --input_list input_list.yaml --binary_file qwen2vl_vision_v68.bin --output_dir bin --config_file backend_config.json ) 2>&1 | tee ctxgen.log | tail -n 40
           ls -la bin
+          [ -s bin/qwen2vl_vision_v68.bin ] || { echo "CONTEXT_BINARY_MISSING"; exit 1; }
           ( cd bin && sha256sum qwen2vl_vision_v68.bin > qwen2vl_vision_v68.sha256 && cat qwen2vl_vision_v68.sha256 )
-          rm -f model.so
+          rm -f "$SO" model.cpp model.bin
           df -h "$W" | tail -n 1
 
       - name: Publish release
@@ -688,8 +583,7 @@ jobs:
           cd "$W/out"
           mkdir -p dist/sdk-android/lib
           cp bin/qwen2vl_vision_v68.bin bin/qwen2vl_vision_v68.sha256 dist/
-          cp convert.log ctxgen.log modgen.log simplify.log precheck.txt dist/ 2>/dev/null || true
-          cp pack.log dist/ 2>/dev/null || true
+          cp convert.log ctxgen.log modgen.log simplify.log dist/ 2>/dev/null || true
           cp -r "../qairt/${QVER}/include" dist/sdk-android/
           cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtp.so "../qairt/${QVER}"/lib/aarch64-android/libQnnSystem.so dist/sdk-android/lib/ 2>/dev/null || true
           cp "../qairt/${QVER}"/lib/aarch64-android/libQnnHtpV68*.so dist/sdk-android/lib/ 2>/dev/null || true
@@ -697,7 +591,7 @@ jobs:
           ls dist/sdk-android/lib
           tar -czf dist/sdk-android.tar.gz -C dist sdk-android && rm -rf dist/sdk-android
           ls -la dist
-          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4))). Constant region folded (rotary positions, masks), Shape/If control flow eliminated (onnxsim=${USE_SIM}), output verified against the original graph with onnxruntime."
+          NOTES="Qwen2-VL-2B vision encoder (onnx-community vision_encoder.onnx, fp32 ONNX -> fp16 QNN) converted with QAIRT ${QVER} for HTP v68. Fixed grid 1x${GH}x${GW} (raw_patches=${RAW}, image tokens=$((RAW/4))). Constant region folded (rotary positions, masks), Shape/If control flow eliminated (onnxsim=${USE_SIM}), output verified against the original graph with onnxruntime (maxdiff reported in simplify.log)."
           gh release create "$TAG" --repo "$REPO" --title "Qwen2-VL vision QNN v68 raw=${RAW} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
           gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           echo "published $TAG"
@@ -709,8 +603,6 @@ jobs:
           name: convert-logs
           path: |
             ${{ env.W }}/out/simplify.log
-            ${{ env.W }}/out/precheck.txt
-            ${{ env.W }}/out/pack.log
             ${{ env.W }}/out/convert.log
             ${{ env.W }}/out/modgen.log
             ${{ env.W }}/out/ctxgen.log
