@@ -42,7 +42,7 @@ jobs:
           [ -x "$CLANG" ] || { echo CLANG_NOT_FOUND; exit 1; }
           INC="$GITHUB_WORKSPACE/qairt/${QVER}/include"
           echo "NDK: $NDK"
-          "$CLANG" -O2 -std=c11 -Wall -o qnn_runner qnn_runner.c -I"$INC" -ldl 2>&1 | tail -n 30
+          "$CLANG" -O2 -std=c11 -Wall -o qnn_runner qnn_runner.c -I"$INC" -I"$INC/QNN" -I"$INC/QNN/HTP" -ldl 2>&1 | tail -n 30
           ls -la qnn_runner
           echo "interp=$(readelf -l qnn_runner | awk -F: '/interpreter/{print $2}' | tr -d ' ]' | cut -c1-40)"
           readelf -d qnn_runner | grep NEEDED || true
