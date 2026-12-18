@@ -1,8 +1,8 @@
-// qnn_runner.c —— 自写 QNN 加载器 v3（bionic, aarch64, QNN 2.40 头文件）
-// v3 修正：stdout 无缓冲 + stderr 阶段标记（崩溃不再丢输出，且能定位到具体 API 调用）；
-//          compose 先走「无图配置」(graphConfigs=NULL，封装层原生支持)，再两种结构布局回退
-//          （回退结构两个字段都是合法指针，布局猜错也只是不匹配、不会崩）；getProviders 有界遍历；
-//          deviceCreate 失败不致命；错误码附后端消息。
+// qnn_runner.c —— 自写 QNN 加载器 v4（bionic, aarch64, QNN 2.40 头文件）
+// v4 修正：QnnInterface_getProviders 按 2.40 头文件真实签名调用——
+//          Qnn_ErrorHandle_t QnnInterface_getProviders(const QnnInterface_t*** providerList, uint32_t* numProviders);
+//          （v3 误当「无参返回指针」调用，x0/x1 为垃圾值被函数写入 → SIGSEGV；反汇编 cbz x0/cbz x1 + str [x0]/str [x1] 证实）
+//          provider 按 Genie 方式遍历选择（名字前缀 QnnHtp，回退首个），打印 coreApiVersion。
 //   lib 模式: dlopen 模型库 → QnnModel_composeGraphs（补丁库自动跳过节点预检）→ 设输入(fp32→fp16)
 //             → graphFinalize → graphExecute → 存输出（可选保存 context binary）
 //   bin 模式: contextCreateFromBinary → graphRetrieve → 设输入 → graphExecute → 存输出
@@ -42,7 +42,7 @@ typedef struct {
   uint32_t numOutputTensors;
 } GraphInfo_t;
 typedef GraphInfo_t* GraphInfoPtr_t;
-typedef QnnInterface_t** (*GetProvidersFn_t)(void);
+typedef Qnn_ErrorHandle_t (*GetProvidersFn_t)(const QnnInterface_t*** providerList, uint32_t* numProviders);
 typedef int (*ComposeFn_t)(Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYPE, Qnn_ContextHandle_t,
                            const void*, uint32_t, GraphInfoPtr_t**, uint32_t*,
                            bool, QnnLog_Callback_t, QnnLog_Level_t);
@@ -247,16 +247,23 @@ int main(int argc, char** argv) {
   GetProvidersFn_t getProviders = (GetProvidersFn_t)dlsym(hb, "QnnInterface_getProviders");
   if (!getProviders) { fprintf(stderr, "[ERR] dlsym getProviders: %s\n", dlerror()); return 1; }
   STAGE(ST_GETPROV);
-  QnnInterface_t** provs = getProviders();
-  if (!provs || !provs[0]) { fprintf(stderr, "[ERR] getProviders returned no providers\n"); return 1; }
+  uint32_t numProviders = 0;
+  QnnInterface_t** provs = NULL;
+  Qnn_ErrorHandle_t gpErr = getProviders((const QnnInterface_t***)&provs, &numProviders);
+  if (gpErr != QNN_SUCCESS) {
+    fprintf(stderr, "[ERR] getProviders: code=0x%08x\n", (unsigned)gpErr);
+    return 1;
+  }
+  if (!provs || !numProviders) { fprintf(stderr, "[ERR] getProviders returned no providers\n"); return 1; }
   QnnInterface_t prov;
   bool found = false;
-  for (int i = 0; i < 8 && provs[i]; i++) {
+  for (uint32_t i = 0; i < numProviders; i++) {
     const char* nm = provs[i]->providerName;
-    printf("[prov] %d: %s\n", i, nm ? nm : "(null)");
+    printf("[prov] %u: %s core=%u.%u\n", i, nm ? nm : "(null)",
+           provs[i]->apiVersion.coreApiVersion.major, provs[i]->apiVersion.coreApiVersion.minor);
     if (!found && nm && !strncmp(nm, "QnnHtp", 6)) { prov = *provs[i]; found = true; }
   }
-  if (!found) { fprintf(stderr, "[ERR] no QnnHtp provider\n"); return 1; }
+  if (!found) { prov = *provs[0]; found = true; }
   QNN_INTERFACE_VER_TYPE* I = &prov.QNN_INTERFACE_VER_NAME;
   Qnn_LogHandle_t logHandle = NULL;
   STAGE(ST_LOGCREATE);
