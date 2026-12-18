@@ -36,18 +36,21 @@ jobs:
           echo "toolkit zip: $z bytes"
           [ "$z" -gt "$ZIPMIN" ] || { echo "download incomplete"; exit 1; }
 
-      - name: Unzip toolkit and drop unused platform dirs
+      - name: Unzip toolkit and drop unused platform dirs (keep lib/python)
         run: |
           unzip -q "v${QVER}.zip" && rm -f "v${QVER}.zip"
           cd "qairt/${QVER}"
-          for d in lib/*; do
+          for d in lib/*/; do
             case "$d" in
-              lib/x86_64-linux-clang|lib/aarch64-android) ;;
+              lib/aarch64-android/|lib/x86_64-linux-clang/|lib/python/|lib/hexagon-*) ;;
               *) rm -rf "$d" ;;
             esac
           done
           rm -rf bin/windows* bin/arm64x-windows-msvc bin/x86_64-windows-msvc bin/aarch64-windows-msvc docs examples 2>/dev/null || true
-          du -sh . ; df -h . | tail -n 1
+          echo "--- lib dirs after cleanup ---"
+          ls lib | tr '\n' ' '; echo
+          du -sh .
+          df -h . | tail -n 1
 
       - name: Linux dependencies for the toolkit
         run: |
@@ -55,13 +58,14 @@ jobs:
           yes | sudo ./check-linux-dependency.sh >/tmp/dep.log 2>&1 || true
           tail -n 3 /tmp/dep.log || true
 
-      - name: Python dependencies
+      - name: Python dependencies (system python 3.10)
         run: |
+          python3 --version
           python3 -m pip --version >/dev/null 2>&1 || sudo apt-get install -y -qq python3-pip
           python3 -m pip install --upgrade pip >/dev/null 2>&1 || true
           python3 -m pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
             opencv-python-headless pandas scipy scikit-optimize optuna plotly xlsxwriter pytest paramiko pathlib2 2>&1 | tail -n 2
-          python3 -m pip install "onnxruntime>=1.17" 2>&1 | tail -n 2
+          python3 -m pip install "onnxruntime>=1.17" 2>&1 | tail -n 3
           python3 -c "import onnxruntime as o; print('MAIN_ORT_OK', o.__version__)" || { echo "MAIN_ORT_INSTALL_FAILED"; exit 1; }
 
       - name: Functional precheck (converter frontend import, onnx version ladder)
@@ -70,16 +74,30 @@ jobs:
           source bin/envsetup.sh
           export PYTHONPATH="$PWD/lib/python:${PYTHONPATH:-}"
           IMP='from qti.aisw.converters.onnx import OnnxConverterFrontend; print("CONVERTER_IMPORT_OK")'
-          if ! python3 -c "$IMP" 2>/tmp/imp.err; then
+          try_import() {
+            if python3 -c "$IMP" 2>/tmp/imp.err; then return 0; fi
             if grep -q 'libpython3' /tmp/imp.err; then
+              echo "removing DT_NEEDED libpython from bundled extensions (patchelf)"
               find lib/python -name '*.so*' -print0 | xargs -0 -r -n1 patchelf --remove-needed libpython3.10.so.1.0 2>/dev/null || true
+              if python3 -c "$IMP" 2>/tmp/imp.err; then return 0; fi
             fi
-            for v in 1.17.0 1.16.0 1.15.0 1.14.1; do
-              python3 -m pip install -q "onnx==$v" 2>&1 | tail -n 1 || true
-              if python3 -c "$IMP" 2>/tmp/imp.err; then echo "import ok with onnx $v"; break; fi
+            return 1
+          }
+          OK=0
+          if try_import; then
+            echo "precheck: converter imports fine with onnx $(python3 -c 'import onnx;print(onnx.__version__)')"
+            OK=1
+          else
+            echo "--- first import failed ---"
+            tail -n 6 /tmp/imp.err || true
+            for v in 1.14.1 1.12.0 1.10.1; do
+              echo "--- retry with onnx==$v ---"
+              python3 -m pip install -q "onnx==$v" 2>&1 | tail -n 2 || true
+              if try_import; then echo "precheck: converter imports fine with onnx $v"; OK=1; break; fi
+              tail -n 4 /tmp/imp.err || true
             done
           fi
-          python3 -c "$IMP" || { echo CONVERTER_IMPORT_FAILED; tail -n 20 /tmp/imp.err; exit 1; }
+          [ "$OK" = 1 ] || { echo "CONVERTER_IMPORT_FAILED"; exit 1; }
 
       - name: Build tiny ONNX (Conv-Add-Relu-Reshape(const shape)-Gemm) and reference raws
         run: |
