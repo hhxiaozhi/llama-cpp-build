@@ -1,18 +1,14 @@
-// qnn_runner.c —— 自写 QNN 加载器 v7（bionic, aarch64, QNN 2.40 头文件）
-// v7 修正：
-//   1) deviceGetInfrastructure 真实签名为 (const QnnDevice_Infrastructure_t*)——QnnDevice_Infrastructure_t
-//      本身是不透明指针；调用后把返回指针强转为 QnnHtpDevice_PerfInfrastructure_t*（QnnHtpDevice.h 注释明确此用法）。
-//   2) HTP 性能投票补齐（v4 缺失导致 DSP graph prepare 报 6020 / Failed to initialize graph memory；
-//      net-run/ctxgen 默认都投 burst 票）：createPowerConfigId(0,0,&id) → setPowerConfig(id, cfgs)。
-//      依次尝试：DCVS_V3(关 DCVS+电压角拉满+sleepLatency40) + RPC延迟100us → 仅 DCVS → 仅 RPC；全部非致命并打印错误码。
-//      环境变量 QNR_PERF=burst(默认)|rpc|none 可跳过/缩减排票，便于不重编译做对照。
-//   3) 修掉 const 限定警告（dummyCfg 改为 const QnnGraph_Config_t*）。
-// 其余保持：无缓冲 stdout + stderr 阶段标记；compose 依次尝试无配置/两种结构布局；错误 _exit；
-// 输入 raw 须按图张量布局（tiny 为 NHWC [1,32,32,3]），fp32→fp16；输出按张量类型原样落盘。
+// qnn_runner.c —— 自写 QNN 加载器 v8（bionic, aarch64, QNN 2.40 头文件）
+// v8 修正（bin 模式）：不再自建张量（DSP 期望真实张量 ID，自建 ID=0 会报
+// "Expected Tensor ID: N not found in user-provided tensors"），改为 graphRetrieve 后
+// graphGetGraphInfo 取回图的真实张量（ID/维度/类型齐全），仅填充 clientBuf 后执行。
+// 结构字段名按设备 QnnGraph.h 原文替换（v1/inputTensors/numGraphInputs/outputTensors/numGraphOutputs）。
+// 其余同 v7：perf 投票（QNR_PERF=burst|rpc|none）、无缓冲 stdout、阶段标记、错误 _exit、
+// lib 模式 compose（无配置→两种结构布局回退）、输入 fp32→fp16（须按图布局，如 NHWC）。
 // 用法:
 //   qnn_runner lib <lib.so>  <in.raw> <out.raw> [save_ctx.bin]
-//   qnn_runner bin <ctx.bin> <in.raw> <out.raw> <graphName> <inName> <inDims> <outName> <outDims>
-//   dims 形如 1,32,32,3；QNR_LOG=verbose|info|warn|error（默认 warn）
+//   qnn_runner bin <ctx.bin> <in.raw> <out.raw> <graphName>
+//   QNR_LOG=verbose|info|warn|error（默认 warn）
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -56,14 +52,14 @@ enum {
   ST_PERF, ST_DLOPEN_MODEL, ST_CONTEXTCREATE, ST_COMPOSE_NULL, ST_COMPOSE_NAMEFIRST, ST_COMPOSE_CONFIGSFIRST,
   ST_GRAPHINFO, ST_FILLINPUT, ST_ALLOCOUTPUT, ST_FINALIZE, ST_EXECUTE, ST_DUMP,
   ST_GETBINSIZE, ST_GETBIN, ST_SAVECTX,
-  ST_BIN_READ, ST_BIN_CREATE, ST_BIN_RETRIEVE, ST_BIN_TENSORS, ST_BIN_EXECUTE, ST_BIN_DUMP, ST_MAX
+  ST_BIN_READ, ST_BIN_CREATE, ST_BIN_RETRIEVE, ST_BIN_GINFO, ST_BIN_TENSORS, ST_BIN_EXECUTE, ST_BIN_DUMP, ST_MAX
 };
 static const char* kStages[ST_MAX] = {
   "init", "dlopen libQnnHtp", "getProviders", "logCreate", "backendCreate", "deviceCreate",
   "perf vote", "dlopen model", "contextCreate", "compose(null cfg)", "compose(name-first cfg)", "compose(configs-first cfg)",
   "graphInfo", "fill input", "alloc output", "graphFinalize", "graphExecute", "dump output",
   "contextGetBinarySize", "contextGetBinary", "save ctx",
-  "bin read", "bin createFromBinary", "bin graphRetrieve", "bin build tensors", "bin graphExecute", "bin dump"
+  "bin read", "bin createFromBinary", "bin graphRetrieve", "bin getGraphInfo", "bin tensors", "bin graphExecute", "bin dump"
 };
 static volatile sig_atomic_t g_stage = ST_INIT;
 static void onFatal(int sig) {
@@ -148,7 +144,8 @@ static void print_dims(const Qnn_Tensor_t* t) {
 }
 static int fill_input_fp16(Qnn_Tensor_t* t, const char* path) {
   size_t el = tensor_elems(t), isz = itemsize(t->v2.dataType);
-  printf("[in ] %s type=%d dtype=%d ", t->v2.name, (int)t->v2.type, (int)t->v2.dataType);
+  printf("[in ] %s id=%u type=%d dtype=%d memType=%d ", t->v2.name, t->v2.id, (int)t->v2.type,
+         (int)t->v2.dataType, (int)t->v2.memType);
   print_dims(t);
   printf(" elems=%zu\n", el);
   if (isz != 2 || t->v2.dataType != QNN_DATATYPE_FLOAT_16) {
@@ -175,7 +172,8 @@ static int alloc_output(Qnn_Tensor_t* t) {
   memset(buf, 0, el * isz);
   t->v2.clientBuf.data = buf;
   t->v2.clientBuf.dataSize = (uint32_t)(el * isz);
-  printf("[out] %s type=%d dtype=%d ", t->v2.name, (int)t->v2.type, (int)t->v2.dataType);
+  printf("[out] %s id=%u type=%d dtype=%d memType=%d ", t->v2.name, t->v2.id, (int)t->v2.type,
+         (int)t->v2.dataType, (int)t->v2.memType);
   print_dims(t);
   printf(" elems=%zu bytes=%u\n", el, t->v2.clientBuf.dataSize);
   return 0;
@@ -201,41 +199,15 @@ static void parse_dims(const char* s, uint32_t* dims, uint32_t* rank) {
     if (*p == ',') p++;
   }
 }
-static void build_tensor(Qnn_Tensor_t* t, const char* name, const uint32_t* dims, uint32_t rank,
-                        Qnn_TensorType_t type) {
-  memset(t, 0, sizeof(*t));
-  t->version = QNN_TENSOR_VERSION_2;
-  t->v2.id = 0;
-  t->v2.name = name;
-  t->v2.type = type;
-  t->v2.dataFormat = QNN_TENSOR_DATA_FORMAT_DENSE;
-  t->v2.dataType = QNN_DATATYPE_FLOAT_16;
-  Qnn_QuantizeParams_t qp = { QNN_DEFINITION_UNDEFINED,
-                              QNN_QUANTIZATION_ENCODING_UNDEFINED,
-                              { .scaleOffsetEncoding = { .scale = 0.0f, .offset = 0 } } };
-  t->v2.quantizeParams = qp;
-  Qnn_SparseParams_t sp = { QNN_SPARSE_LAYOUT_UNDEFINED,
-                            { .hybridCoo = { .numSpecifiedElements = 0, .numSparseDimensions = 0 } } };
-  t->v2.sparseParams = sp;
-  t->v2.rank = rank;
-  t->v2.dimensions = (uint32_t*)dims;
-  t->v2.memType = QNN_TENSORMEMTYPE_RAW;
-  t->v2.clientBuf.data = NULL;
-  t->v2.clientBuf.dataSize = 0;
-  t->v2.isDynamicDimensions = NULL;
-  t->v2.isProduced = 0;
-}
 static int perf_apply(QnnHtpDevice_PerfInfrastructure_t* pi, uint32_t cfgId,
                       const QnnHtpPerfInfrastructure_PowerConfig_t** cfgs, const char* tag) {
   Qnn_ErrorHandle_t se = pi->setPowerConfig(cfgId, cfgs);
   printf("[perf] setPowerConfig(%s) rc=0x%08x\n", tag, (unsigned)se);
   return se == QNN_SUCCESS;
 }
-// HTP 性能投票（签名与用法取自设备 2.40 头文件原文）：不透明指针出参 + 强转
 static void perf_vote(QNN_INTERFACE_VER_TYPE* I) {
   STAGE(ST_PERF);
-  printf("[perf] v7 vote\n");
-  const char* mode = getenv("QNR_PERF");  // burst(默认) | rpc | none
+  const char* mode = getenv("QNR_PERF");
   if (mode && !strcmp(mode, "none")) { printf("[perf] skipped (QNR_PERF=none)\n"); return; }
   if (!I->deviceGetInfrastructure) { printf("[perf] deviceGetInfrastructure fn null\n"); return; }
   QnnDevice_Infrastructure_t infra = NULL;
@@ -292,7 +264,7 @@ int main(int argc, char** argv) {
   if (argc < 5) {
     fprintf(stderr,
             "usage:\n  %s lib <lib.so> <in.raw> <out.raw> [save_ctx.bin]\n"
-            "  %s bin <ctx.bin> <in.raw> <out.raw> <graphName> <inName> <inDims> <outName> <outDims>\n",
+            "  %s bin <ctx.bin> <in.raw> <out.raw> <graphName>\n",
             argv[0], argv[0]);
     return 2;
   }
@@ -427,27 +399,35 @@ int main(int argc, char** argv) {
     if (fread(buf, 1, bsize, f) != bsize) { fprintf(stderr, "[ERR] short read %s\n", target); die(1); }
     fclose(f);
     printf("[bin] %s (%zu bytes)\n", target, bsize);
-    if (argc < 10) { fprintf(stderr, "[ERR] bin mode needs graphName inName inDims outName outDims\n"); die(2); }
+    if (argc < 6) { fprintf(stderr, "[ERR] bin mode needs <graphName>\n"); die(2); }
     STAGE(ST_BIN_CREATE);
     if (report(I, "contextCreateFromBinary",
                I->contextCreateFromBinary(backend, device, ccfgs, buf, bsize, &context, NULL))) die(1);
     STAGE(ST_BIN_RETRIEVE);
     if (report(I, "graphRetrieve", I->graphRetrieve(context, argv[5], &graph))) die(1);
+    STAGE(ST_BIN_GINFO);
+    if (!I->graphGetGraphInfo) { fprintf(stderr, "[ERR] graphGetGraphInfo fn null\n"); die(1); }
+    QnnGraph_GraphInfo_t* ginfo = NULL;
+    if (report(I, "graphGetGraphInfo", I->graphGetGraphInfo(graph, &ginfo))) die(1);
+    if (!ginfo) { fprintf(stderr, "[ERR] null graph info\n"); die(1); }
+    Qnn_Tensor_t* bins   = ginfo->v1.inputTensors;
+    uint32_t bnin        = ginfo->v1.numGraphInputs;
+    Qnn_Tensor_t* bouts  = ginfo->v1.outputTensors;
+    uint32_t bnout       = ginfo->v1.numGraphOutputs;
+    printf("[ginfo] inputs=%u outputs=%u\n", bnin, bnout);
+    if (!bnin || !bnout || !bins || !bouts) { fprintf(stderr, "[ERR] no io tensors in graph info\n"); die(1); }
     STAGE(ST_BIN_TENSORS);
-    uint32_t ind[8], oud[8], inr, outr;
-    parse_dims(argv[7], ind, &inr);
-    parse_dims(argv[9], oud, &outr);
-    Qnn_Tensor_t tin, tout;
-    build_tensor(&tin, argv[6], ind, inr, QNN_TENSOR_TYPE_APP_WRITE);
-    build_tensor(&tout, argv[8], oud, outr, QNN_TENSOR_TYPE_APP_READ);
-    if (fill_input_fp16(&tin, inRaw)) die(1);
-    if (alloc_output(&tout)) die(1);
+    for (uint32_t i = 0; i < bnin; i++)
+      if (fill_input_fp16(&bins[i], inRaw)) die(1);
+    for (uint32_t i = 0; i < bnout; i++)
+      if (alloc_output(&bouts[i])) die(1);
     double te = now_ms();
     STAGE(ST_BIN_EXECUTE);
-    if (report(I, "graphExecute", I->graphExecute(graph, &tin, 1, &tout, 1, NULL, NULL))) die(1);
+    if (report(I, "graphExecute", I->graphExecute(graph, bins, bnin, bouts, bnout, NULL, NULL))) die(1);
     printf("[execute] %.1f ms\n", now_ms() - te);
     STAGE(ST_BIN_DUMP);
-    dump_output(&tout, outRaw);
+    dump_output(&bouts[0], outRaw);
+    if (I->graphFreeGraphInfo) I->graphFreeGraphInfo(ginfo);
   }
   printf("RUNNER_OK total=%.0f ms\n", now_ms() - t0);
   return 0;
