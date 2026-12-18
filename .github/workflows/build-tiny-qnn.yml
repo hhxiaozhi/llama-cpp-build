@@ -109,7 +109,7 @@ jobs:
           rng = np.random.RandomState(7)
           N = 32
           w1 = (rng.randn(8, 3, 3, 3) * 0.1).astype(np.float32)
-          b1 = np.zeros((8,), np.float32)
+          b1 = np.zeros((1, 8, 1, 1), np.float32)
           w2 = (rng.randn(8 * N * N, 10) * 0.05).astype(np.float32)
           b2 = np.zeros((10,), np.float32)
           shape = np.array([1, 8 * N * N], np.int64)
