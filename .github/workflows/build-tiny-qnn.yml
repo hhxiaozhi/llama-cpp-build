@@ -114,11 +114,12 @@ jobs:
           b2 = np.zeros((10,), np.float32)
           shape = np.array([1, 8 * N * N], np.int64)
           nodes = [
-              helper.make_node('Conv', ['pixel_values', 'w1'], ['c1'], name='conv1', kernel_shape=[3, 3], pad=[1, 1]),
+              helper.make_node('Conv', ['pixel_values', 'w1'], ['c1'], name='conv1', kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
               helper.make_node('Add', ['c1', 'b1'], ['a1'], name='bias1'),
               helper.make_node('Relu', ['a1'], ['r1'], name='relu1'),
               helper.make_node('Reshape', ['r1', 'shape'], ['flat'], name='reshape1'),
-              helper.make_node('Gemm', ['flat', 'w2', 'b2'], ['out'], name='fc'),
+              helper.make_node('Relu', ['flat'], ['flat2'], name='relu2'),
+              helper.make_node('Gemm', ['flat2', 'w2', 'b2'], ['out'], name='fc'),
           ]
           g = helper.make_graph(
               nodes, 'tiny',
