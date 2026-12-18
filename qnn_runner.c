@@ -1,9 +1,14 @@
-// qnn_runner.c —— 自写 QNN 加载器 v6（bionic, aarch64, QNN 2.40 头文件）
-// 相对 v5：perf 投票按设备头文件原文签名（createPowerConfigId(deviceId, coreId, &id)、setPowerConfig(id, cfgs**)，
-// PowerConfig_t = option + union；deviceGetInfrastructure 入参为 QnnDevice_Infrastructure_t*，perf 成员名在落盘时
-// 按设备 QnnDevice.h 原文替换占位符 @@PERF@@）；工作流补 -I$INC/QNN -I$INC/QNN/HTP。
-// 保持：无缓冲 stdout + stderr 阶段标记；compose 依次尝试无配置/两种结构布局；错误 _exit；
-// 输入 raw 须按图张量布局（本 tiny 为 NHWC [1,32,32,3]），fp32→fp16；输出按张量类型原样落盘。
+// qnn_runner.c —— 自写 QNN 加载器 v7（bionic, aarch64, QNN 2.40 头文件）
+// v7 修正：
+//   1) deviceGetInfrastructure 真实签名为 (const QnnDevice_Infrastructure_t*)——QnnDevice_Infrastructure_t
+//      本身是不透明指针；调用后把返回指针强转为 QnnHtpDevice_PerfInfrastructure_t*（QnnHtpDevice.h 注释明确此用法）。
+//   2) HTP 性能投票补齐（v4 缺失导致 DSP graph prepare 报 6020 / Failed to initialize graph memory；
+//      net-run/ctxgen 默认都投 burst 票）：createPowerConfigId(0,0,&id) → setPowerConfig(id, cfgs)。
+//      依次尝试：DCVS_V3(关 DCVS+电压角拉满+sleepLatency40) + RPC延迟100us → 仅 DCVS → 仅 RPC；全部非致命并打印错误码。
+//      环境变量 QNR_PERF=burst(默认)|rpc|none 可跳过/缩减排票，便于不重编译做对照。
+//   3) 修掉 const 限定警告（dummyCfg 改为 const QnnGraph_Config_t*）。
+// 其余保持：无缓冲 stdout + stderr 阶段标记；compose 依次尝试无配置/两种结构布局；错误 _exit；
+// 输入 raw 须按图张量布局（tiny 为 NHWC [1,32,32,3]），fp32→fp16；输出按张量类型原样落盘。
 // 用法:
 //   qnn_runner lib <lib.so>  <in.raw> <out.raw> [save_ctx.bin]
 //   qnn_runner bin <ctx.bin> <in.raw> <out.raw> <graphName> <inName> <inDims> <outName> <outDims>
@@ -220,29 +225,65 @@ static void build_tensor(Qnn_Tensor_t* t, const char* name, const uint32_t* dims
   t->v2.isDynamicDimensions = NULL;
   t->v2.isProduced = 0;
 }
-// HTP 性能投票（签名取自设备 2.40 头文件原文）：deviceId/coreId 取 0，RPC 控制延迟 100us
-static void perf_vote(QNN_INTERFACE_VER_TYPE* I, Qnn_DeviceHandle_t device) {
+static int perf_apply(QnnHtpDevice_PerfInfrastructure_t* pi, uint32_t cfgId,
+                      const QnnHtpPerfInfrastructure_PowerConfig_t** cfgs, const char* tag) {
+  Qnn_ErrorHandle_t se = pi->setPowerConfig(cfgId, cfgs);
+  printf("[perf] setPowerConfig(%s) rc=0x%08x\n", tag, (unsigned)se);
+  return se == QNN_SUCCESS;
+}
+// HTP 性能投票（签名与用法取自设备 2.40 头文件原文）：不透明指针出参 + 强转
+static void perf_vote(QNN_INTERFACE_VER_TYPE* I) {
   STAGE(ST_PERF);
-  QnnDevice_Infrastructure_t infra = QNN_DEVICE_INFRASTRUCTURE_INIT;
-  Qnn_ErrorHandle_t gi = I->deviceGetInfrastructure(device, &infra);
-  printf("[perf] getInfrastructure rc=0x%08x\n", (unsigned)gi);
-  if (gi != QNN_SUCCESS) return;
-  QnnHtpDevice_PerfInfrastructure_t* pi = &infra.htpPerfInfrastructure;
+  printf("[perf] v7 vote\n");
+  const char* mode = getenv("QNR_PERF");  // burst(默认) | rpc | none
+  if (mode && !strcmp(mode, "none")) { printf("[perf] skipped (QNR_PERF=none)\n"); return; }
+  if (!I->deviceGetInfrastructure) { printf("[perf] deviceGetInfrastructure fn null\n"); return; }
+  QnnDevice_Infrastructure_t infra = NULL;
+  Qnn_ErrorHandle_t gi = I->deviceGetInfrastructure(&infra);
+  printf("[perf] getInfrastructure rc=0x%08x infra=%p\n", (unsigned)gi, (void*)infra);
+  if (gi != QNN_SUCCESS || !infra) return;
+  QnnHtpDevice_PerfInfrastructure_t* pi = (QnnHtpDevice_PerfInfrastructure_t*)infra;
   if (!pi->createPowerConfigId || !pi->setPowerConfig) {
-    printf("[perf] perf infra fn null (create=%p set=%p)\n", (void*)pi->createPowerConfigId, (void*)pi->setPowerConfig);
+    printf("[perf] perf infra fn null (create=%p set=%p)\n",
+           (void*)pi->createPowerConfigId, (void*)pi->setPowerConfig);
     return;
   }
   uint32_t cfgId = 0;
   Qnn_ErrorHandle_t ce = pi->createPowerConfigId(0u, 0u, &cfgId);
   printf("[perf] createPowerConfigId rc=0x%08x id=%u\n", (unsigned)ce, cfgId);
   if (ce != QNN_SUCCESS) return;
-  QnnHtpPerfInfrastructure_PowerConfig_t pc;
-  memset(&pc, 0, sizeof(pc));
-  pc.option                  = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
-  pc.rpcControlLatencyConfig = 100u;
-  const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&pc, NULL};
-  Qnn_ErrorHandle_t se = pi->setPowerConfig(cfgId, cfgs);
-  printf("[perf] setPowerConfig(rpc_control_latency=100) rc=0x%08x\n", (unsigned)se);
+  QnnHtpPerfInfrastructure_PowerConfig_t dcvsCfg, rpcCfg;
+  memset(&dcvsCfg, 0, sizeof(dcvsCfg));
+  memset(&rpcCfg, 0, sizeof(rpcCfg));
+  dcvsCfg.option                      = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+  dcvsCfg.dcvsV3Config.contextId      = 0u;
+  dcvsCfg.dcvsV3Config.setDcvsEnable  = 1u;
+  dcvsCfg.dcvsV3Config.dcvsEnable     = 0u;
+  dcvsCfg.dcvsV3Config.setSleepLatency = 1u;
+  dcvsCfg.dcvsV3Config.sleepLatency   = 40u;
+  dcvsCfg.dcvsV3Config.setBusParams   = 1u;
+  dcvsCfg.dcvsV3Config.busVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+  dcvsCfg.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+  dcvsCfg.dcvsV3Config.busVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+  dcvsCfg.dcvsV3Config.setCoreParams  = 1u;
+  dcvsCfg.dcvsV3Config.coreVoltageCornerMin    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+  dcvsCfg.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+  dcvsCfg.dcvsV3Config.coreVoltageCornerMax    = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+  rpcCfg.option                   = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+  rpcCfg.rpcControlLatencyConfig  = 100u;
+  int done = 0;
+  if (!mode || strcmp(mode, "rpc") != 0) {
+    const QnnHtpPerfInfrastructure_PowerConfig_t* cfgsA[] = {&dcvsCfg, &rpcCfg, NULL};
+    done = perf_apply(pi, cfgId, cfgsA, "dcvs+rpc");
+    if (!done) {
+      const QnnHtpPerfInfrastructure_PowerConfig_t* cfgsC[] = {&dcvsCfg, NULL};
+      done = perf_apply(pi, cfgId, cfgsC, "dcvs-only");
+    }
+  }
+  if (!done) {
+    const QnnHtpPerfInfrastructure_PowerConfig_t* cfgsB[] = {&rpcCfg, NULL};
+    perf_apply(pi, cfgId, cfgsB, "rpc-only");
+  }
 }
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -300,7 +341,7 @@ int main(int argc, char** argv) {
   const QnnDevice_Config_t* dcfgs[] = {NULL};
   STAGE(ST_DEVICECREATE);
   if (report(I, "deviceCreate(non-fatal)", I->deviceCreate(logHandle, dcfgs, &device))) device = NULL;
-  if (device) perf_vote(I, device);
+  perf_vote(I);
   Qnn_ContextHandle_t context = NULL;
   Qnn_GraphHandle_t graph = NULL;
   GraphInfoPtr_t* graphsInfo = NULL;
@@ -314,7 +355,7 @@ int main(int argc, char** argv) {
     if (!compose) { fprintf(stderr, "[ERR] dlsym composeGraphs: %s\n", dlerror()); die(1); }
     STAGE(ST_CONTEXTCREATE);
     if (report(I, "contextCreate", I->contextCreate(backend, NULL, ccfgs, &context))) die(1);
-    QnnGraph_Config_t* dummyCfg = NULL;
+    const QnnGraph_Config_t* dummyCfg = NULL;
     CfgNameFirst_t a; a.graphName = "model"; a.graphConfigs = &dummyCfg;
     CfgConfigsFirst_t b; b.graphConfigs = &dummyCfg; b.graphName = "model";
     int rc = -1;
