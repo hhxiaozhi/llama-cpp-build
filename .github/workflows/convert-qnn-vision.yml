@@ -521,6 +521,146 @@ jobs:
           ls -la "$W"/*.onnx* "$W"/out/*.raw 2>/dev/null
           df -h "$W" | tail -n 1
 
+      - name: Replace patch-embed Conv (5D -> Conv3d disabled on HTP v68) with equivalent Gemm (ORT-verified)
+        run: |
+          cd "$W"
+          python3 - <<'PY' 2>&1 | tee out/patchgemm.log
+          import os, time, itertools, numpy as np, onnx, onnxruntime as ort
+          from onnx import helper, numpy_helper, TensorProto
+          W = os.environ['W']
+          N = int(os.environ['RAW'])
+          so = ort.SessionOptions()
+          so.log_severity_level = 3
+          m = onnx.load('vision_final.onnx', load_external_data=False)
+          g = m.graph
+          inits = {t.name: t for t in g.initializer}
+          gin = g.input[0].name
+          print('graph: nodes %d inits %d input %s outputs %s' % (len(g.node), len(g.initializer), gin, [o.name for o in g.output]), flush=True)
+          convs = [n for n in g.node if n.op_type == 'Conv']
+          print('Conv nodes:', [(n.name, list(n.input), list(n.output)) for n in convs], flush=True)
+          assert len(convs) == 1, 'expected exactly one Conv (patch embed), got %d' % len(convs)
+          conv = convs[0]
+          ci = list(g.node).index(conv)
+          attrs = {a.name: (list(a.ints) if a.ints else a.i) for a in conv.attribute}
+          print('conv %s attrs %s' % (conv.name, attrs), flush=True)
+          def read_init(t):
+              if t.data_location == TensorProto.EXTERNAL:
+                  ed = {d.key: d.value for d in t.external_data}
+                  with open(ed['location'], 'rb') as fh:
+                      fh.seek(int(ed.get('offset', 0)))
+                      raw = fh.read(int(ed['length']))
+                  arr = np.frombuffer(raw, dtype=np.dtype(helper.tensor_dtype_to_np_dtype(t.data_type))).reshape(tuple(t.dims))
+              else:
+                  arr = numpy_helper.to_array(t)
+              print('init %s: dtype %s shape %s' % (t.name, arr.dtype, arr.shape), flush=True)
+              return np.array(arr, dtype=np.float32)
+          Wt = read_init(inits[conv.input[1]])
+          has_bias = len(conv.input) > 2 and conv.input[2] in inits
+          bias = read_init(inits[conv.input[2]]) if has_bias else np.zeros(Wt.shape[0], np.float32)
+          O = Wt.shape[0]
+          kern = list(Wt.shape[2:])
+          assert attrs.get('group', 1) in (1, [1]), 'grouped conv not supported'
+          assert list(attrs.get('dilations', [1] * len(kern))) == [1] * len(kern), 'dilated conv'
+          assert list(attrs.get('pads', [0] * (2 * len(kern)))) == [0] * (2 * len(kern)), 'padded conv'
+          assert list(attrs.get('strides', kern)) == kern and list(attrs.get('kernel_shape', kern)) == kern, 'stride/kernel must equal kernel (whole-patch conv)'
+          prod = {}
+          for i, n in enumerate(g.node):
+              for o in n.output:
+                  if o:
+                      prod[o] = i
+          chain = []
+          cur = conv.input[0]
+          while cur != gin and cur in prod:
+              n = g.node[prod[cur]]
+              chain.append('%s:%s%s' % (n.op_type, n.name, list(n.input)))
+              cur = n.input[0]
+          print('chain gin->conv (reverse): %s | consumers of gin: %d' % (chain, sum(1 for n in g.node if gin in n.input)), flush=True)
+          inf = onnx.shape_inference.infer_shapes(m)
+          vinfo = {v.name: (v.type.tensor_type.elem_type, [d.dim_value for d in v.type.tensor_type.shape.dim]) for v in list(inf.graph.value_info) + list(inf.graph.output) + list(inf.graph.input)}
+          def et(nm):
+              return vinfo[nm][0] if nm in vinfo and vinfo[nm][0] != 0 else TensorProto.FLOAT
+          print('conv input %s %s' % (conv.input[0], vinfo.get(conv.input[0])), flush=True)
+          x0 = np.random.default_rng(1).standard_normal((N, 1176)).astype(np.float32)
+          pm = onnx.load('vision_final.onnx', load_external_data=False)
+          pg = pm.graph
+          del pg.output[:]
+          pg.output.append(helper.make_tensor_value_info(conv.output[0], et(conv.output[0]), None))
+          s = ort.InferenceSession(pm.SerializeToString(), so, providers=['CPUExecutionProvider'])
+          y = np.array(s.run(None, {gin: x0})[0], dtype=np.float32)
+          print('conv output %s %s' % (conv.output[0], y.shape), flush=True)
+          assert y.size == N * O, 'unexpected conv output size %d' % y.size
+          scale = float(np.abs(y).max())
+          variants = []
+          for a in range(y.ndim):
+              if y.shape[a] == O:
+                  variants.append(('axis%d' % a, np.moveaxis(y, a, 0).reshape(O, N)))
+          results = []
+          for perm in itertools.permutations(range(1, Wt.ndim)):
+              W2 = Wt.transpose((0,) + perm).reshape(O, -1)
+              if W2.shape[1] != 1176:
+                  continue
+              gm = (x0 @ W2.T + bias).T
+              for vname, yv in variants:
+                  results.append((float(np.abs(gm - yv).max()), perm, vname))
+          results.sort()
+          print('conv shape %s | weight %s | scale %.3e | top candidates: %s' % (y.shape, Wt.shape, scale, results[:3]), flush=True)
+          best_diff, best_perm, best_vname = results[0]
+          assert best_diff <= 1e-2 * max(1.0, scale), 'no equivalent Gemm found (best diff %.3e)' % best_diff
+          assert results[1][0] > 10 * best_diff, 'ambiguous candidates'
+          W2 = np.ascontiguousarray(Wt.transpose((0,) + best_perm).reshape(O, -1), dtype=np.float32)
+          print('chosen weight axis order %s (output variant %s) -> W2 %s, diff %.3e' % (best_perm, best_vname, W2.shape, best_diff), flush=True)
+          reach = {conv.output[0]}
+          changed = True
+          while changed:
+              changed = False
+              for n in g.node:
+                  if any(i in reach for i in n.input if i):
+                      for o in n.output:
+                          if o and o not in reach:
+                              reach.add(o)
+                              changed = True
+          cands = sorted([t for t in reach if t in vinfo and vinfo[t][1] == [N, O] and prod.get(t, -1) > ci], key=lambda t: prod[t])
+          print('replacement candidates (first 5): %s' % cands[:5], flush=True)
+          assert cands, 'no [N,O] tensor downstream of conv'
+          T = cands[0]
+          print('replacing producer of %s (node %d: %s %s) with Gemm on %s' % (T, prod[T], g.node[prod[T]].op_type, g.node[prod[T]].name, gin), flush=True)
+          s_old = ort.InferenceSession(onnx.load('vision_final.onnx', load_external_data=False).SerializeToString(), so, providers=['CPUExecutionProvider'])
+          y_old = s_old.run(None, {gin: x0})[0]
+          w2name, b2name = 'patch_embed_gemm_weight', 'patch_embed_gemm_bias'
+          new_node = helper.make_node('Gemm', [gin, w2name] + ([b2name] if has_bias else []), [T], name='patch_embed_gemm', alpha=1.0, beta=1.0, transA=0, transB=1)
+          nodes = list(g.node)
+          need = {o.name for o in g.output}
+          keep = []
+          for n in reversed(nodes):
+              if T in n.output:
+                  continue
+              if any(o in need for o in n.output if o):
+                  keep.append(n)
+                  need.update(i for i in n.input if i)
+          keep.reverse()
+          used = {i for n in keep for i in n.input if i}
+          keep_inits = [t for t in g.initializer if t.name in used]
+          new_inits = [numpy_helper.from_array(W2, w2name)] + ([numpy_helper.from_array(np.ascontiguousarray(bias, dtype=np.float32), b2name)] if has_bias else [])
+          g.ClearField('node')
+          g.node.extend([new_node] + keep)
+          g.ClearField('initializer')
+          g.initializer.extend(keep_inits + new_inits)
+          del g.value_info[:]
+          print('nodes %d -> %d, inits %d -> %d' % (len(nodes), len(g.node), len(inits), len(g.initializer)), flush=True)
+          onnx.checker.check_model(m)
+          s_new = ort.InferenceSession(m.SerializeToString(), so, providers=['CPUExecutionProvider'])
+          y_new = s_new.run(None, {gin: x0})[0]
+          diff = float(np.abs(y_new.astype(np.float32) - y_old.astype(np.float32)).max())
+          scale_out = float(np.abs(y_old.astype(np.float32)).max())
+          print('new vs old full graph: %s | maxdiff %.3e | maxabs %.3e' % (list(y_new.shape), diff, scale_out), flush=True)
+          assert diff <= 1e-2 * max(1.0, scale_out), 'PATCHGEMM_VERIFY_FAILED'
+          onnx.save(m, 'vision_final.onnx')
+          print('saved vision_final.onnx %d bytes; PATCHGEMM_OK' % os.path.getsize('vision_final.onnx'), flush=True)
+          PY
+          grep -q PATCHGEMM_OK out/patchgemm.log || { echo "PATCHGEMM_FAILED"; exit 1; }
+          ls -la "$W"/vision_final.onnx
+          df -h "$W" | tail -n 1
+
       - name: Split vision encoder into 3 block-aligned parts (chained ORT equivalence vs reference)
         run: |
           cd "$W"
@@ -745,6 +885,7 @@ jobs:
           path: |
             ${{ env.W }}/out/split.log
             ${{ env.W }}/out/simplify.log
+            ${{ env.W }}/out/patchgemm.log
             ${{ env.W }}/out/p*/convert.log
             ${{ env.W }}/out/p*/modgen_android.log
           if-no-files-found: ignore
