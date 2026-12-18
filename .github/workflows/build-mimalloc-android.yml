@@ -12,18 +12,24 @@ jobs:
           unzip -q android-ndk-r25c-linux.zip
           echo "NDK=$GITHUB_WORKSPACE/android-ndk-r25c" >> $GITHUB_ENV
 
-      - name: Download mimalloc source (release tarball, no git)
+      - name: Download mimalloc source (tarball; owner/tag fallbacks)
         run: |
-          for u in \
-            "https://github.com/mimalloc/mimalloc/archive/refs/tags/v2.2.4.tar.gz" \
-            "https://github.com/mimalloc/mimalloc/archive/refs/tags/v2.2.2.tar.gz" \
-            "https://github.com/mimalloc/mimalloc/archive/refs/tags/v2.1.2.tar.gz" \
-            "https://github.com/mimalloc/mimalloc/archive/refs/heads/master.tar.gz"; do
-            if curl -fsSL --retry 3 --max-time 120 -o mimalloc.tar.gz "$u"; then
-              echo "src: $u"; break
-            fi
+          ok=""
+          for owner in microsoft mimalloc; do
+            for ref in refs/tags/v2.2.4 refs/tags/v2.2.2 refs/tags/v2.1.7 refs/tags/v2.1.2 refs/heads/master; do
+              u="https://github.com/$owner/mimalloc/archive/$ref.tar.gz"
+              if curl -fsSL --retry 2 --max-time 180 -o mimalloc.tar.gz "$u" 2>/tmp/curl_err.txt; then
+                ok="$u"; break 2
+              fi
+              echo "miss: $u ($(head -c 100 /tmp/curl_err.txt | tr '\n' ' '))"
+            done
           done
-          [ -s mimalloc.tar.gz ] || { echo SRC_DOWNLOAD_FAILED; exit 1; }
+          if [ -z "$ok" ] || [ ! -s mimalloc.tar.gz ]; then
+            u="https://codeload.github.com/microsoft/mimalloc/tar.gz/refs/heads/master"
+            if curl -fsSL --retry 2 --max-time 180 -o mimalloc.tar.gz "$u" 2>/tmp/curl_err.txt; then ok="$u"; fi
+          fi
+          [ -n "$ok" ] && [ -s mimalloc.tar.gz ] || { echo SRC_DOWNLOAD_FAILED; cat /tmp/curl_err.txt | head -c 300; exit 1; }
+          echo "src: $ok ($(stat -c%s mimalloc.tar.gz) bytes)"
           tar xzf mimalloc.tar.gz
           mv mimalloc-* mimalloc
           echo "MI=$GITHUB_WORKSPACE/mimalloc" >> $GITHUB_ENV
@@ -35,8 +41,11 @@ jobs:
                 -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
                 -DMI_OVERRIDE=ON -DMI_BUILD_SHARED=ON -DMI_BUILD_STATIC=OFF \
                 -DMI_BUILD_OBJECT=OFF -DMI_BUILD_TESTS=OFF -DMI_BUILD_BENCHMARKS=OFF \
-                -DCMAKE_BUILD_TYPE=Release ..
-          cmake --build . -j"$(nproc)"
+                -DCMAKE_BUILD_TYPE=Release .. 2>&1 | tail -n 25
+          cmake --build . -j"$(nproc)" 2>&1 | tail -n 25
+          LIB=$(find . \( -name 'libmimalloc.so' -o -name 'libmimalloc.so.*' \) | head -n 1)
+          [ -n "$LIB" ] || { echo NO_LIB; find . -maxdepth 2 -type f | head -n 30; exit 1; }
+          cp -L "$LIB" ./libmimalloc_final.so && mv -f ./libmimalloc_final.so ./libmimalloc.so
           ls -la libmimalloc.so
 
       - name: Verify and strip
