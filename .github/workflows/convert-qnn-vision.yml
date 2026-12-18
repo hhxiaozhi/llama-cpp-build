@@ -697,9 +697,8 @@ jobs:
               set -e
               SO=$(find . -path '*aarch64-android*' -name "libqwen2vl_p$p.so" 2>/dev/null | head -n 1)
               if [ -z "$SO" ] || [ ! -s "$SO" ]; then echo "ANDROID_MODEL_LIB_MISSING p$p"; find . -maxdepth 4 -type f | head -n 20; exit 1; fi
-              objdump -T "$SO" 2>/dev/null | awk '{print $NF}' | grep -q '^QnnModel_composeGraphs$' \
-                || readelf --dyn-syms --use-dynamic -W "$SO" 2>/dev/null | awk '{print $NF}' | grep -q '^QnnModel_composeGraphs$' \
-                || { echo "MODEL_PROVIDER_SYMBOL_MISSING p$p"; exit 1; }
+              SYMS="$(objdump -T "$SO" 2>/dev/null | awk '{print $NF}'; readelf --dyn-syms --use-dynamic -W "$SO" 2>/dev/null | awk '{print $NF}')"
+              printf '%s\n' "$SYMS" | grep -q '^QnnModel_composeGraphs$' || { echo "MODEL_PROVIDER_SYMBOL_MISSING p$p"; exit 1; }
               echo "MODEL_PROVIDER_OK p$p"
               echo "android model lib p$p: $SO ($(stat -c%s "$SO") bytes)"
             ) || { echo "PART_${p}_FAILED"; exit 1; }
