@@ -521,135 +521,209 @@ jobs:
           ls -la "$W"/*.onnx* "$W"/out/*.raw 2>/dev/null
           df -h "$W" | tail -n 1
 
-      - name: ONNX -> model.cpp (fp16, external weights accepted by the converter)
+      - name: Split vision encoder into 3 block-aligned parts (chained ORT equivalence vs reference)
         run: |
           cd "$W"
-          source "qairt/${QVER}/bin/envsetup.sh"
-          cd out
-          IN="$W/vision_final.onnx"
-          echo "convert input: $IN ($(stat -c%s "$IN") bytes) + external weights $(stat -c%s "$W/vision_encoder.onnx_data" 2>/dev/null || echo '?') bytes"
-          df -h "$W" | tail -n 1
-          ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 60
-          ls -la model.cpp model.bin 2>&1
-          echo "--- converter error lines (excluding known benign GEMM->FC notes) ---"
-          grep -i -E 'No translation|error|traceback|fail' convert.log | grep -v 'GEMM operation is not supported in the general case' | head -n 30 || true
-          [ -s model.cpp ] && [ -s model.bin ] || { echo "CONVERTER_OUTPUT_MISSING"; exit 1; }
-          rm -f "$W"/vision_*.onnx "$W"/vision_*.onnx.data
-          if [ -d "$W/simenv" ]; then rm -rf "$W/simenv"; fi
-          echo "freed ONNX files"
-          df -h "$W" | tail -n 1
-
-      - name: Print graph I/O tensor definitions from model.cpp
-        run: |
-          cd "$W/out"
-          python3 - <<'PY'
-          import mmap, os, re
+          python3 - <<'PY' 2>&1 | tee out/split.log
+          import os, re, time, numpy as np, onnx, onnxruntime as ort
+          from onnx import helper, TensorProto
           W = os.environ['W']
-          def snip(mm, name):
-              i = mm.find(('"%s"' % name).encode())
-              if i < 0:
-                  return '?', '?', '?'
-              seg = mm[i:i + 2500].decode('utf-8', 'replace')
-              dt = re.findall(r'dataType\s*=\s*(QNN_DATATYPE_\w+)', seg)
-              tt = re.findall(r'type\s*=\s*(QNN_TENSOR_TYPE_\w+)', seg)
-              rk = re.findall(r'rank\s*=\s*(\d+)', seg)
-              return (dt[0] if dt else '?'), ('rank=' + rk[0] if rk else '?'), (tt[0] if tt else '?')
-          res = {}
-          with open(os.path.join(W, 'out', 'model.cpp'), 'rb') as f:
-              mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-              for nm in ('pixel_values', 'image_features'):
-                  dt, rk, tt = snip(mm, nm)
-                  print('%s dataType=%s %s type=%s' % (nm, dt, rk, tt), flush=True)
-                  res[nm] = dt
-              mm.close()
-          def dt_of(nm):
-              return 'float16' if 'FLOAT_16' in res.get(nm, '') else 'float32'
-          with open(os.path.join(W, 'out', 'io.txt'), 'w') as f:
-              f.write('input=%s\noutput=%s\n' % (dt_of('pixel_values'), dt_of('image_features')))
-          print(open(os.path.join(W, 'out', 'io.txt')).read(), flush=True)
+          N = int(os.environ['RAW'])
+          so = ort.SessionOptions()
+          so.log_severity_level = 3
+          m = onnx.load('vision_final.onnx', load_external_data=False)
+          g = m.graph
+          nodes = list(g.node)
+          inits = {t.name: t for t in g.initializer}
+          gin = [x.name for x in g.input]
+          gout = [o.name for o in g.output]
+          def tbytes(t):
+              ext = {d.key: d.value for d in t.external_data}
+              if 'length' in ext:
+                  return int(ext['length'])
+              try:
+                  isz = np.dtype(helper.tensor_dtype_to_np_dtype(t.data_type)).itemsize
+              except Exception:
+                  isz = 4
+              n = 1
+              for d in t.dims:
+                  n *= d
+              return n * isz
+          prod = {}
+          for i, n in enumerate(nodes):
+              for o in n.output:
+                  if o:
+                      prod[o] = i
+          blk = re.compile(r'blocks?[._](\d+)')
+          ids = []
+          cur = -1
+          for n in nodes:
+              mm = blk.search(n.name or '')
+              if mm:
+                  cur = int(mm.group(1))
+              ids.append(cur)
+          print('nodes %d inits %d inputs %s outputs %s maxblock %d' % (len(nodes), len(g.initializer), gin, gout, max(ids)), flush=True)
+          cum = 0
+          cums = []
+          seen = set()
+          for n in nodes:
+              for x in n.input:
+                  if x in inits and x not in seen:
+                      seen.add(x)
+                      cum += tbytes(inits[x])
+              cums.append(cum)
+          total = cum
+          cands = [i for i in range(len(nodes) - 1) if ids[i] != ids[i + 1]]
+          nearest = lambda t: min(cands, key=lambda i: abs(cums[i] - t))
+          c1 = nearest(total / 3.0)
+          c2 = nearest(2 * total / 3.0)
+          assert c1 < c2, (c1, c2)
+          bounds = [-1, c1, c2, len(nodes) - 1]
+          print('total weight bytes %d | cut after node %d (%s, w=%.2f) and %d (%s, w=%.2f)' % (
+              total, c1, nodes[c1].name, cums[c1] / total, c2, nodes[c2].name, cums[c2] / total), flush=True)
+          specs = []
+          for p in range(3):
+              lo, hi = bounds[p] + 1, bounds[p + 1]
+              P = nodes[lo:hi + 1]
+              pinits = {x for n in P for x in n.input if x in inits}
+              ins = []
+              for n in P:
+                  for x in n.input:
+                      if x and x not in pinits and prod.get(x, -1) < lo and x not in ins:
+                          ins.append(x)
+              for x in ins:
+                  assert x in prod or x == gin[0], ('DANGLING', p, x)
+                  assert x not in gin or (p == 0 and x == gin[0]), ('graph input consumed in a later part', x)
+              outs = []
+              if p == 2:
+                  outs = list(gout)
+              else:
+                  for x, i in prod.items():
+                      if lo <= i <= hi:
+                          consumers = [q for q in range(i + 1, len(nodes)) if x in nodes[q].input]
+                          if consumers and min(consumers) > hi and x not in outs:
+                              outs.append(x)
+              specs.append((lo, hi, ins, outs, [inits[x] for x in pinits]))
+          boundary = sorted({x for s in specs for x in s[2]} | {x for s in specs for x in s[3]})
+          print('boundary tensors (%d): %s' % (len(boundary), boundary), flush=True)
+          try:
+              inferred = onnx.shape_inference.infer_shapes(onnx.load('vision_final.onnx', load_external_data=False))
+              vi = {v.name: v for v in inferred.graph.value_info}
+          except Exception as e:
+              print('shape inference failed: %s' % str(e)[:200], flush=True)
+              vi = {}
+          # probe: run the full graph once with the boundary tensors as outputs to learn exact shapes
+          probe_out = [x for x in boundary if x not in gin]
+          pm = onnx.load('vision_final.onnx', load_external_data=False)
+          pg = pm.graph
+          del pg.output[:]
+          for x in probe_out:
+              pg.output.append(vi[x] if x in vi else helper.make_tensor_value_info(x, TensorProto.FLOAT, None))
+          x_in = np.random.default_rng(0).standard_normal((N, 1176)).astype(np.float32)
+          t0 = time.time()
+          s = ort.InferenceSession(pm.SerializeToString(), so, providers=['CPUExecutionProvider'])
+          res = s.run(None, {gin[0]: x_in})
+          shapes = {gin[0]: [N, 1176]}
+          shapes.update({o.name: list(v.shape) for o, v in zip(s.get_outputs(), res)})
+          del s, res
+          print('probe: %d outputs in %.1fs' % (len(probe_out), time.time() - t0), flush=True)
+          paths = []
+          for p, (lo, hi, ins, outs, pinits) in enumerate(specs):
+              P = nodes[lo:hi + 1]
+              iv = [helper.make_tensor_value_info(nm, TensorProto.FLOAT, shapes[nm]) for nm in ins]
+              ov = [helper.make_tensor_value_info(nm, TensorProto.FLOAT, shapes[nm]) for nm in outs]
+              pg = helper.make_graph(P, 'part%d' % (p + 1), iv, ov, pinits)
+              pm = helper.make_model(pg, opset_imports=list(m.opset_import))
+              pm.ir_version = m.ir_version
+              onnx.checker.check_model(pm)
+              path = 'vision_part%d.onnx' % (p + 1)
+              onnx.save(pm, path)
+              ib = sum(tbytes(inits[x]) for n in P for x in n.input if x in inits)
+              print('part %d: nodes %d (idx %d-%d) weights %d bytes in %s %s out %s %s -> %s' % (
+                  p + 1, len(P), lo, hi, ib, ins, [shapes[n] for n in ins], outs, [shapes[n] for n in outs], path), flush=True)
+              paths.append((path, ins, outs))
+          store = {gin[0]: x_in}
+          for path, ins, outs in paths:
+              s = ort.InferenceSession(path, so, providers=['CPUExecutionProvider'])
+              got = [i.name for i in s.get_inputs()]
+              assert set(got) == set(ins), (got, ins)
+              res = s.run(None, {k: store[k] for k in got})
+              store.update({o.name: v for o, v in zip(s.get_outputs(), res)})
+              del s
+          y = store[gout[0]]
+          ref = np.fromfile(os.path.join(W, 'out', 'ref_output_fp32.raw'), dtype=np.float32).reshape(y.shape)
+          diff = float(np.abs(y - ref).max())
+          scale = float(np.abs(ref).max())
+          print('chain vs full reference: %s | maxdiff %.3e | maxabs %.3e' % (y.shape, diff, scale), flush=True)
+          assert diff <= 1e-2 * max(1.0, scale), 'CHAIN_VERIFY_FAILED'
+          def safe(nm):
+              return re.sub(r'[^A-Za-z0-9_]', '_', nm)
+          np.ascontiguousarray(x_in).tofile(os.path.join(W, 'out', 'ref_input_fp32.raw'))
+          x_in.astype(np.float16).tofile(os.path.join(W, 'out', 'ref_input_fp16.raw'))
+          for nm in boundary:
+              np.ascontiguousarray(store[nm], dtype=np.float32).tofile(os.path.join(W, 'out', 'bdry_%s.raw' % safe(nm)))
+          np.ascontiguousarray(y, dtype=np.float32).tofile(os.path.join(W, 'out', 'ref_output_fp32.raw'))
+          print('saved ref_input_fp32/fp16.raw, %d bdry_<tensor>.raw, ref_output_fp32.raw' % len(boundary), flush=True)
+          print('SPLIT_OK', flush=True)
           PY
+          grep -q SPLIT_OK out/split.log || { echo "SPLIT_FAILED"; exit 1; }
+          ls -la "$W"/vision_part*.onnx "$W"/out/*.raw | sed 's/^/  /'
+          df -h "$W" | tail -n 1
 
-      - name: Build aarch64-android model library (NDK) and collect runtime tools
+      - name: Convert each part (fp16) and build aarch64-android model libs
         run: |
-          cd "$W/out"
-          NDK="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
-          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-            NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
-          fi
+          cd "$W"
+          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | head -n 1)
           if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then echo "NDK_NOT_FOUND"; ls /usr/local/lib/android/sdk 2>/dev/null || true; exit 1; fi
           export ANDROID_NDK_ROOT="$NDK" ANDROID_NDK_HOME="$NDK" ANDROID_NDK="$NDK"
           export PATH="$NDK:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           echo "NDK: $NDK"
-          CXXSH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-          [ -f "$CXXSH" ] || { echo "CXX_SHARED_NOT_FOUND: $CXXSH"; exit 1; }
-          source "../qairt/${QVER}/bin/envsetup.sh"
+          source "qairt/${QVER}/bin/envsetup.sh"
           echo "QNN_SDK_ROOT=$QNN_SDK_ROOT"
-          for t in qnn-net-run qnn-context-binary-generator; do
-            [ -x "../qairt/${QVER}/bin/aarch64-android/$t" ] || { echo "TOOLS_MISSING $t"; exit 1; }
+          for p in 1 2 3; do
+            mkdir -p "out/p$p"
+            ( cd "out/p$p"
+              IN="$W/vision_part$p.onnx"
+              echo "--- convert part $p: $IN ($(stat -c%s "$IN") bytes proto) ---"
+              set +e
+              ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 12
+              echo "converter rc=${PIPESTATUS[0]} p$p"
+              set -e
+              [ -s model.cpp ] && [ -s model.bin ] || { echo "CONVERTER_OUTPUT_MISSING p$p"; ls -la; exit 1; }
+              ls -la model.cpp model.bin | sed 's/^/  /'
+              set +e
+              ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_p$p -o . -t aarch64-android ) 2>&1 | tee modgen_android.log | tail -n 6
+              echo "generator rc=${PIPESTATUS[0]} p$p"
+              set -e
+              SO=$(find . -path '*aarch64-android*' -name "libqwen2vl_p$p.so" 2>/dev/null | head -n 1)
+              if [ -z "$SO" ] || [ ! -s "$SO" ]; then echo "ANDROID_MODEL_LIB_MISSING p$p"; find . -maxdepth 4 -type f | head -n 20; exit 1; fi
+              objdump -T "$SO" 2>/dev/null | awk '{print $NF}' | grep -q '^QnnModel_composeGraphs$' \
+                || readelf --dyn-syms --use-dynamic -W "$SO" 2>/dev/null | awk '{print $NF}' | grep -q '^QnnModel_composeGraphs$' \
+                || { echo "MODEL_PROVIDER_SYMBOL_MISSING p$p"; exit 1; }
+              echo "MODEL_PROVIDER_OK p$p"
+              echo "android model lib p$p: $SO ($(stat -c%s "$SO") bytes)"
+            ) || { echo "PART_${p}_FAILED"; exit 1; }
           done
-          echo "--- qnn-model-lib-generator -t aarch64-android ---"
-          set +e
-          ( time qnn-model-lib-generator -c model.cpp -b model.bin -l qwen2vl_vision -o . -t aarch64-android ) 2>&1 | tee modgen_android.log | tail -n 25
-          echo "generator rc=${PIPESTATUS[0]}"
-          set -e
-          dynsyms() {
-            : > "$2"
-            objdump -T "$1" >> "$2" 2>/dev/null || true
-            if [ ! -s "$2" ]; then readelf --dyn-syms --use-dynamic -W "$1" >> "$2" 2>/dev/null || true; fi
-            [ -s "$2" ]
-          }
-          SO=$(find "$W/out" -path '*aarch64-android*' -name 'libqwen2vl_vision.so' 2>/dev/null | head -n 1 || true)
-          if [ -n "$SO" ] && [ -s "$SO" ]; then
-            echo "generator android model lib: $SO ($(stat -c%s "$SO") bytes)"
-            readelf -d "$SO" 2>/dev/null | grep NEEDED | sed 's/^/  needed: /' || true
-            if dynsyms "$SO" "$W/out/dynsyms_gen.txt"; then
-              echo "--- generator lib dynamic symbols matching Qnn ---"
-              { awk '{print $NF}' "$W/out/dynsyms_gen.txt" | grep -i -E '^qnn' | sort -u | head -n 20 | sed 's/^/  gen: /'; } || true
-            else
-              echo "could not read dynamic symbols of generator lib"
-            fi
-            if ! grep -q 'QnnModel_composeGraphs' "$W/out/dynsyms_gen.txt" 2>/dev/null; then
-              echo "generator lib lacks QnnModel_composeGraphs -> manual NDK compile"
-              SO=""
-            fi
-          else
-            echo "generator produced no android lib; fallback manual NDK compile"
-            tail -n 25 modgen_android.log | cut -c1-200 || true
-          fi
-          if [ -z "$SO" ]; then
-            CXXBIN=""
-            for c in aarch64-linux-android29-clang++ aarch64-linux-android24-clang++ aarch64-linux-android21-clang++; do
-              if [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$c" ]; then CXXBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$c"; break; fi
-            done
-            [ -n "$CXXBIN" ] || { echo "NDK_CXX_NOT_FOUND"; exit 1; }
-            SRC="$W/out/jni/model.cpp"; [ -f "$SRC" ] || SRC="$W/out/model.cpp"
-            WU=$(find "$QNN_SDK_ROOT" -name QnnWrapperUtils.hpp 2>/dev/null | head -n 1 || true)
-            echo "manual compile: src=$SRC wrapper=${WU:-none} compiler=$CXXBIN"
-            mkdir -p android
-            ( time "$CXXBIN" -shared -fPIC -O2 -std=c++17 -fvisibility=default -I"$QNN_SDK_ROOT/include/QNN" -I"$QNN_SDK_ROOT/include" -I"$W/out/jni" ${WU:+-I"$(dirname "$WU")"} "$SRC" -o android/libqwen2vl_vision.so ) 2>&1 | tail -n 20
-            SO="$W/out/android/libqwen2vl_vision.so"
-            if dynsyms "$SO" "$W/out/dynsyms_manual.txt"; then
-              { awk '{print $NF}' "$W/out/dynsyms_manual.txt" | grep -i -E '^qnn' | sort -u | head -n 20 | sed 's/^/  manual: /'; } || true
-            fi
-          fi
-          [ -s "$SO" ] || { echo "ANDROID_MODEL_LIB_MISSING"; exit 1; }
-          echo "final android model lib: $SO ($(stat -c%s "$SO") bytes)"
-          if dynsyms "$SO" "$W/out/dynsyms_final.txt" && grep -q 'QnnModel_composeGraphs' "$W/out/dynsyms_final.txt"; then
-            echo "MODEL_PROVIDER_OK"
-          else
-            echo "MODEL_PROVIDER_SYMBOL_MISSING"
-            awk '{print $NF}' "$W/out/dynsyms_final.txt" 2>/dev/null | grep -i -E '^qnn' | sort -u | head -n 20 | sed 's/^/  symbol: /' || true
-            exit 1
-          fi
-          mkdir -p dist
-          cp "$SO" dist/libqwen2vl_vision.so
-          cp "$CXXSH" dist/libc++_shared.so
-          for t in qnn-net-run qnn-context-binary-generator; do
-            cp "../qairt/${QVER}/bin/aarch64-android/$t" "dist/$t"
-            echo "  $t: interp=$(readelf -l "dist/$t" | awk -F: '/interpreter/{print $2}' | tr -d ' ]' | cut -c1-30) needed=$(readelf -d "dist/$t" | awk -F'[][]' '/NEEDED/{printf "%s ", $2}')"
+          echo "--- converter error lines (excluding known benign GEMM->FC notes) ---"
+          grep -i -E 'No translation|error|traceback|fail' out/p*/convert.log | grep -v 'GEMM operation is not supported in the general case' | head -n 30 || true
+          df -h "$W" | tail -n 1
+
+      - name: Assemble dist (3 model libs + reference/boundary raws + logs)
+        run: |
+          cd "$W/out"
+          rm -rf dist && mkdir -p dist
+          for p in 1 2 3; do
+            find "$W/out/p$p" -name "libqwen2vl_p$p.so" -exec cp {} dist/ \;
+            cp "p$p/convert.log" "dist/convert_p$p.log"
+            cp "p$p/modgen_android.log" "dist/modgen_p$p.log"
           done
-          cp io.txt ref_input_fp32.raw ref_input_fp16.raw ref_output_fp32.raw simplify.log convert.log modgen_android.log dist/ 2>/dev/null || true
+          cp split.log simplify.log dist/
+          cp ref_*.raw bdry_*.raw dist/
           ls -la dist | sed 's/^/  /'
+          du -sh dist
+          rm -f "$W"/vision_*.onnx "$W"/vision_*.onnx.data
+          rm -rf "$W/simenv" 2>/dev/null || true
+          echo "freed ONNX files"
           df -h "$W" | tail -n 1
 
       - name: Publish android model lib, tools and reference raws
@@ -658,8 +732,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           cd "$W/out"
-          [ -s dist/libqwen2vl_vision.so ] || { echo "DIST_MODEL_LIB_MISSING"; exit 1; }
-          NOTES="Qwen2-VL-2B vision encoder, aarch64-android QNN model library libqwen2vl_vision.so (QAIRT ${QVER} converter, fp16; input pixel_values [${RAW},1176], output image_features [$((RAW/4)),1536]; grid 1x${GH}x${GW} baked, verified vs original graph). Context binary must be prepared on the v68 device with the 2.51 HTP runtime; tools/ (qnn-context-binary-generator, qnn-net-run) are the SDK's aarch64-android host tools. ref_* raws are the fixed reference input and the onnxruntime fp32 reference output."
+          for p in 1 2 3; do [ -s "dist/libqwen2vl_p$p.so" ] || { echo "DIST_MODEL_LIB_MISSING p$p"; ls -la dist; exit 1; }; done
+          NOTES="Qwen2-VL-2B vision encoder split into 3 block-aligned parts (weights ~1/3 each, fp16; QAIRT ${QVER} converter): aarch64-android QNN model libraries libqwen2vl_p1.so / libqwen2vl_p2.so / libqwen2vl_p3.so (graph name model in each; part1 input pixel_values [${RAW},1176], part2/3 inputs = boundary tensors of the previous part, final output image_features [$((RAW/4)),1536]). Each part must be context-prepared on the v68 device (2.40 ctxgen, with the compose-validation patch) and executed with the 2.51 HTP runtime. ref_* raws: fixed reference input (fp32/fp16) and reference output; bdry_<tensor>.raw: boundary tensors from chained ORT (fp32, file name = tensor name with non-alphanumerics replaced by _). Chained ORT of the 3 parts verified against the full graph (see split.log)."
           gh release create "$TAG" --repo "$REPO" --title "Qwen2-VL vision QNN v68 raw=${RAW} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
           gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           echo "published $TAG"
@@ -670,10 +744,9 @@ jobs:
         with:
           name: convert-logs
           path: |
+            ${{ env.W }}/out/split.log
             ${{ env.W }}/out/simplify.log
-            ${{ env.W }}/out/convert.log
-            ${{ env.W }}/out/modgen_android.log
-            ${{ env.W }}/out/io.txt
-            ${{ env.W }}/out/dynsyms_final.txt
+            ${{ env.W }}/out/p*/convert.log
+            ${{ env.W }}/out/p*/modgen_android.log
           if-no-files-found: ignore
           retention-days: 14
