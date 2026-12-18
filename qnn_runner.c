@@ -1,10 +1,12 @@
-// qnn_runner.c —— 自写 QNN 加载器（bionic, aarch64）：
-//   lib 模式: 加载模型库 .so → composeGraphs(补丁库自动跳过预检) → 设输入 → graphFinalize → graphExecute → 存输出(可选保存 context binary)
+// qnn_runner.c —— 自写 QNN 加载器（bionic, aarch64, QNN 2.40 头文件）：
+//   lib 模式: dlopen 模型库 → QnnModel_composeGraphs（补丁库自动跳过节点预检）→ 设输入(fp32→fp16)
+//             → graphFinalize → graphExecute → 存输出（可选保存 context binary）
 //   bin 模式: contextCreateFromBinary → graphRetrieve → 设输入 → graphExecute → 存输出
-// 输入 raw 为 fp32（自动转 fp16）；输出按张量数据类型原样落盘（fp16）。
 // 用法:
-//   qnn_runner lib  <lib.so>   <in.raw> <out.raw> [save_ctx.bin]
-//   qnn_runner bin  <ctx.bin>  <in.raw> <out.raw> <graphName> <inName> <inDims> <outName> <outDims>
+//   qnn_runner lib <lib.so>  <in.raw> <out.raw> [save_ctx.bin]
+//   qnn_runner bin <ctx.bin> <in.raw> <out.raw> <graphName> <inName> <inDims> <outName> <outDims>
+//   dims 形如 1,3,32,32；输入 raw 为 fp32（自动转 fp16），输出按张量数据类型原样落盘（fp16）
+// 环境变量 QNR_LOG=verbose|info|warn|error 控制后端日志级别（默认 warn）
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,8 +25,9 @@
 #include "QNN/QnnTensor.h"
 #include "QNN/QnnInterface.h"
 
-typedef struct { const char* graphName; const QnnGraph_Config_t** graphConfigs; } GraphConfigInfoA_t;
+// 封装层（share/QNN/converter/jni/QnnWrapperUtils.hpp）里的结构，布局与生成库 ABI 一致
 typedef struct { const QnnGraph_Config_t** graphConfigs; const char* graphName; } GraphConfigInfoB_t;
+typedef struct { const char* graphName; const QnnGraph_Config_t** graphConfigs; } GraphConfigInfoA_t;
 typedef struct {
   Qnn_GraphHandle_t graph;
   char* graphName;
@@ -35,8 +38,8 @@ typedef struct {
 } GraphInfo_t;
 typedef GraphInfo_t* GraphInfoPtr_t;
 typedef int (*ComposeFn_t)(Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYPE, Qnn_ContextHandle_t,
-                           const void*, uint32_t, GraphInfoPtr_t**, uint32_t*, bool,
-                           QnnLog_Callback_t, QnnLog_Level_t);
+                           const void*, uint32_t, GraphInfoPtr_t**, uint32_t*,
+                           bool, QnnLog_Callback_t, QnnLog_Level_t);
 
 static double now_ms(void) {
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -47,6 +50,13 @@ static void logcb(const char* fmt, QnnLog_Level_t level, uint64_t timestamp, va_
   vfprintf(stdout, fmt, args);
   fputc('\n', stdout);
   fflush(stdout);
+}
+// 4096 对齐分配（posix_memalign 自 API 17 可用；aligned_alloc 需 API 28）
+static void* aalloc(size_t n) {
+  void* p = NULL;
+  size_t sz = ((n + 4095) / 4096) * 4096;
+  if (posix_memalign(&p, 4096, sz) != 0) return NULL;
+  return p;
 }
 static uint16_t f32_to_f16(float f) {
   uint32_t x; memcpy(&x, &f, 4);
@@ -105,7 +115,8 @@ static int fill_input_fp16(Qnn_Tensor_t* t, const char* path) {
   float* src = malloc(el * 4);
   if (fread(src, 4, el, f) != el) { fprintf(stderr, "[ERR] short read %s\n", path); fclose(f); free(src); return 1; }
   fclose(f);
-  uint16_t* dst = aligned_alloc(4096, ((el * 2 + 4095) / 4096) * 4096);
+  uint16_t* dst = aalloc(el * 2);
+  if (!dst) { fprintf(stderr, "[ERR] oom\n"); free(src); return 1; }
   for (size_t i = 0; i < el; i++) dst[i] = f32_to_f16(src[i]);
   free(src);
   t->v2.clientBuf.data = dst;
@@ -117,7 +128,8 @@ static int fill_input_fp16(Qnn_Tensor_t* t, const char* path) {
 }
 static int alloc_output(Qnn_Tensor_t* t) {
   size_t el = tensor_elems(t), isz = itemsize(t->v2.dataType);
-  uint8_t* buf = aligned_alloc(4096, ((el * isz + 4095) / 4096) * 4096);
+  uint8_t* buf = aalloc(el * isz);
+  if (!buf) { fprintf(stderr, "[ERR] oom\n"); return 1; }
   memset(buf, 0, el * isz);
   t->v2.clientBuf.data = buf;
   t->v2.clientBuf.dataSize = (uint32_t)(el * isz);
@@ -156,19 +168,20 @@ static void build_tensor(Qnn_Tensor_t* t, const char* name, const uint32_t* dims
   t->v2.type = type;
   t->v2.dataFormat = QNN_TENSOR_DATA_FORMAT_DENSE;
   t->v2.dataType = QNN_DATATYPE_FLOAT_16;
-  t->v2.quantizeParams.definition = QNN_DEFINITION_UNDEFINED;
-  t->v2.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_UNDEFINED;
-  t->v2.quantizeParams.scaleOffsetEncoding.scale = 0.0f;
-  t->v2.quantizeParams.scaleOffsetEncoding.offset = 0;
+  // 位置化初始化（与生成的 model.cpp 同款写法，不依赖字段名）
+  Qnn_QuantizeParams_t qp = { QNN_DEFINITION_UNDEFINED,
+                              QNN_QUANTIZATION_ENCODING_UNDEFINED,
+                              { .scaleOffsetEncoding = { .scale = 0.0f, .offset = 0 } } };
+  t->v2.quantizeParams = qp;
+  Qnn_SparseParams_t sp = { QNN_SPARSE_LAYOUT_UNDEFINED,
+                            { .hybridCoo = { .numSpecifiedElements = 0, .numSparseDimensions = 0 } } };
+  t->v2.sparseParams = sp;
   t->v2.rank = rank;
   t->v2.dimensions = (uint32_t*)dims;
   t->v2.memType = QNN_TENSORMEMTYPE_RAW;
   t->v2.clientBuf.data = NULL;
   t->v2.clientBuf.dataSize = 0;
   t->v2.isDynamicDimensions = NULL;
-  t->v2.sparseParams.layout = QNN_SPARSE_LAYOUT_UNDEFINED;
-  t->v2.sparseParams.hybridCoo.numSpecifiedElements = 0;
-  t->v2.sparseParams.hybridCoo.numSparseDimensions = 0;
   t->v2.isProduced = 0;
 }
 int main(int argc, char** argv) {
@@ -212,7 +225,8 @@ int main(int argc, char** argv) {
   const QnnBackend_Config_t* bcfgs[] = {NULL};
   if (report("backendCreate", I->backendCreate(logHandle, bcfgs, &backend))) return 1;
   Qnn_DeviceHandle_t device = NULL;
-  if (report("deviceCreate", I->deviceCreate(logHandle, &device))) return 1;
+  const QnnDevice_Config_t* dcfgs[] = {NULL};
+  if (report("deviceCreate", I->deviceCreate(logHandle, dcfgs, &device))) return 1;
   Qnn_ContextHandle_t context = NULL;
   Qnn_GraphHandle_t graph = NULL;
   GraphInfoPtr_t* graphsInfo = NULL;
@@ -223,8 +237,8 @@ int main(int argc, char** argv) {
     if (!hm) { fprintf(stderr, "[ERR] dlopen model: %s\n", dlerror()); return 1; }
     ComposeFn_t compose = (ComposeFn_t)dlsym(hm, "QnnModel_composeGraphs");
     if (!compose) { fprintf(stderr, "[ERR] dlsym composeGraphs: %s\n", dlerror()); return 1; }
-    if (report("contextCreate", I->contextCreate(backend, ccfgs, &context))) return 1;
-    // 三种配置布局依次尝试（封装层 getQnnGraphConfigFromInfo 的结构兼容）
+    if (report("contextCreate", I->contextCreate(backend, NULL, ccfgs, &context))) return 1;
+    // 三种配置布局依次尝试（封装层 getQnnGraphConfigFromInfo 的结构兼容；单图时 NULL 配置即可走默认）
     GraphConfigInfoA_t a; a.graphName = "model"; a.graphConfigs = NULL;
     GraphConfigInfoB_t b; b.graphConfigs = NULL; b.graphName = "model";
     int rc = compose(backend, prov.QNN_INTERFACE_VER_NAME, context,
@@ -244,18 +258,24 @@ int main(int argc, char** argv) {
                    &graphsInfo, &numGraphs, false, logcb, lvl);
       printf("[compose] nullcfg rc=%d graphs=%u\n", rc, numGraphs);
     }
-    if (rc != 0 || !graphsInfo || !numGraphs) { fprintf(stderr, "[ERR] composeGraphs failed\n"); return 1; }
+    if (rc != 0 || !graphsInfo || !numGraphs || !graphsInfo[0]) {
+      fprintf(stderr, "[ERR] composeGraphs failed\n");
+      return 1;
+    }
     GraphInfo_t* gi = graphsInfo[0];
     printf("[graph] name=%s inputs=%u outputs=%u\n", gi->graphName ? gi->graphName : "?",
            gi->numInputTensors, gi->numOutputTensors);
     for (uint32_t i = 0; i < gi->numInputTensors; i++)
       if (fill_input_fp16(&gi->inputTensors[i], inRaw)) return 1;
-    for (uint32_t i = 0; i < gi->numOutputTensors; i++) alloc_output(&gi->outputTensors[i]);
+    for (uint32_t i = 0; i < gi->numOutputTensors; i++)
+      if (alloc_output(&gi->outputTensors[i])) return 1;
     double tf = now_ms();
     if (report("graphFinalize", I->graphFinalize(gi->graph, NULL, NULL))) return 1;
     printf("[finalize] %.0f ms\n", now_ms() - tf);
     double te = now_ms();
-    if (report("graphExecute", I->graphExecute(gi->graph, gi->inputTensors, gi->outputTensors))) return 1;
+    if (report("graphExecute",
+               I->graphExecute(gi->graph, gi->inputTensors, gi->numInputTensors,
+                               gi->outputTensors, gi->numOutputTensors, NULL, NULL))) return 1;
     printf("[execute] %.1f ms\n", now_ms() - te);
     dump_output(&gi->outputTensors[0], outRaw);
     if (argc > 5 && argv[5][0]) {
@@ -291,9 +311,9 @@ int main(int argc, char** argv) {
     build_tensor(&tin, argv[6], ind, inr, QNN_TENSOR_TYPE_APP_WRITE);
     build_tensor(&tout, argv[8], oud, outr, QNN_TENSOR_TYPE_APP_READ);
     if (fill_input_fp16(&tin, inRaw)) return 1;
-    alloc_output(&tout);
+    if (alloc_output(&tout)) return 1;
     double te = now_ms();
-    if (report("graphExecute", I->graphExecute(graph, &tin, &tout))) return 1;
+    if (report("graphExecute", I->graphExecute(graph, &tin, 1, &tout, 1, NULL, NULL))) return 1;
     printf("[execute] %.1f ms\n", now_ms() - te);
     dump_output(&tout, outRaw);
   }
