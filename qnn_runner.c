@@ -1,4 +1,8 @@
-// qnn_runner.c —— 自写 QNN 加载器（bionic, aarch64, QNN 2.40 头文件）：
+// qnn_runner.c —— 自写 QNN 加载器 v3（bionic, aarch64, QNN 2.40 头文件）
+// v3 修正：stdout 无缓冲 + stderr 阶段标记（崩溃不再丢输出，且能定位到具体 API 调用）；
+//          compose 先走「无图配置」(graphConfigs=NULL，封装层原生支持)，再两种结构布局回退
+//          （回退结构两个字段都是合法指针，布局猜错也只是不匹配、不会崩）；getProviders 有界遍历；
+//          deviceCreate 失败不致命；错误码附后端消息。
 //   lib 模式: dlopen 模型库 → QnnModel_composeGraphs（补丁库自动跳过节点预检）→ 设输入(fp32→fp16)
 //             → graphFinalize → graphExecute → 存输出（可选保存 context binary）
 //   bin 模式: contextCreateFromBinary → graphRetrieve → 设输入 → graphExecute → 存输出
@@ -13,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <time.h>
 #include <dlfcn.h>
 #include "QNN/QnnLog.h"
@@ -25,9 +30,9 @@
 #include "QNN/QnnTensor.h"
 #include "QNN/QnnInterface.h"
 
-// 封装层（share/QNN/converter/jni/QnnWrapperUtils.hpp）里的结构，布局与生成库 ABI 一致
-typedef struct { const QnnGraph_Config_t** graphConfigs; const char* graphName; } GraphConfigInfoB_t;
-typedef struct { const char* graphName; const QnnGraph_Config_t** graphConfigs; } GraphConfigInfoA_t;
+// 封装层结构（share/QNN/converter/jni/QnnWrapperUtils.hpp），与生成库 ABI 一致
+typedef struct { const char* graphName; const QnnGraph_Config_t** graphConfigs; } CfgNameFirst_t;
+typedef struct { const QnnGraph_Config_t** graphConfigs; const char* graphName; } CfgConfigsFirst_t;
 typedef struct {
   Qnn_GraphHandle_t graph;
   char* graphName;
@@ -37,9 +42,32 @@ typedef struct {
   uint32_t numOutputTensors;
 } GraphInfo_t;
 typedef GraphInfo_t* GraphInfoPtr_t;
+typedef QnnInterface_t** (*GetProvidersFn_t)(void);
 typedef int (*ComposeFn_t)(Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYPE, Qnn_ContextHandle_t,
                            const void*, uint32_t, GraphInfoPtr_t**, uint32_t*,
                            bool, QnnLog_Callback_t, QnnLog_Level_t);
+
+enum {
+  ST_INIT, ST_DLOPEN_HTP, ST_GETPROV, ST_LOGCREATE, ST_BACKENDCREATE, ST_DEVICECREATE,
+  ST_DLOPEN_MODEL, ST_CONTEXTCREATE, ST_COMPOSE_NULL, ST_COMPOSE_NAMEFIRST, ST_COMPOSE_CONFIGSFIRST,
+  ST_GRAPHINFO, ST_FILLINPUT, ST_ALLOCOUTPUT, ST_FINALIZE, ST_EXECUTE, ST_DUMP,
+  ST_GETBINSIZE, ST_GETBIN, ST_SAVECTX,
+  ST_BIN_READ, ST_BIN_CREATE, ST_BIN_RETRIEVE, ST_BIN_TENSORS, ST_BIN_EXECUTE, ST_BIN_DUMP, ST_MAX
+};
+static const char* kStages[ST_MAX] = {
+  "init", "dlopen libQnnHtp", "getProviders", "logCreate", "backendCreate", "deviceCreate",
+  "dlopen model", "contextCreate", "compose(null cfg)", "compose(name-first cfg)", "compose(configs-first cfg)",
+  "graphInfo", "fill input", "alloc output", "graphFinalize", "graphExecute", "dump output",
+  "contextGetBinarySize", "contextGetBinary", "save ctx",
+  "bin read", "bin createFromBinary", "bin graphRetrieve", "bin build tensors", "bin graphExecute", "bin dump"
+};
+static volatile sig_atomic_t g_stage = ST_INIT;
+static void onFatal(int sig) {
+  fprintf(stderr, "[SIG] signal %d during stage %d: %s\n", sig, (int)g_stage, kStages[g_stage]);
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+#define STAGE(id) do { g_stage = (id); fprintf(stderr, "[stage] %s\n", kStages[id]); } while (0)
 
 static double now_ms(void) {
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -51,7 +79,7 @@ static void logcb(const char* fmt, QnnLog_Level_t level, uint64_t timestamp, va_
   fputc('\n', stdout);
   fflush(stdout);
 }
-// 4096 对齐分配（posix_memalign 自 API 17 可用；aligned_alloc 需 API 28）
+// 4096 对齐分配（posix_memalign 自 API 17 可用）
 static void* aalloc(size_t n) {
   void* p = NULL;
   size_t sz = ((n + 4095) / 4096) * 4096;
@@ -98,16 +126,27 @@ static size_t tensor_elems(const Qnn_Tensor_t* t) {
   for (uint32_t i = 0; i < t->v2.rank; i++) n *= (size_t)t->v2.dimensions[i];
   return n;
 }
-static int report(const char* step, Qnn_ErrorHandle_t err) {
+static int report(QNN_INTERFACE_VER_TYPE* I, const char* step, Qnn_ErrorHandle_t err) {
   if (err == QNN_SUCCESS) return 0;
-  fprintf(stderr, "[ERR] %s: code=0x%08x\n", step, (unsigned)err);
+  const char* msg = NULL;
+  if (I && I->errorGetMessage) I->errorGetMessage(err, &msg);
+  fprintf(stderr, "[ERR] %s: code=0x%08x msg=%s\n", step, (unsigned)err, msg ? msg : "(null)");
+  if (msg && I && I->errorFreeVerboseMessage) I->errorFreeVerboseMessage(msg);
   return 1;
+}
+static void print_dims(const Qnn_Tensor_t* t) {
+  printf("rank=%u dims[0..2]=%u,%u,%u", t->v2.rank,
+         t->v2.rank > 0 ? t->v2.dimensions[0] : 0u, t->v2.rank > 1 ? t->v2.dimensions[1] : 0u,
+         t->v2.rank > 2 ? t->v2.dimensions[2] : 0u);
 }
 // 读 fp32 raw → 按 fp16 填充 clientBuf；返回 0 成功
 static int fill_input_fp16(Qnn_Tensor_t* t, const char* path) {
   size_t el = tensor_elems(t), isz = itemsize(t->v2.dataType);
+  printf("[in ] %s type=%d dtype=%d ", t->v2.name, (int)t->v2.type, (int)t->v2.dataType);
+  print_dims(t);
+  printf(" elems=%zu\n", el);
   if (isz != 2 || t->v2.dataType != QNN_DATATYPE_FLOAT_16) {
-    fprintf(stderr, "[ERR] input %s dataType not fp16 (%d)\n", t->v2.name, t->v2.dataType);
+    fprintf(stderr, "[ERR] input %s dataType not fp16 (%d)\n", t->v2.name, (int)t->v2.dataType);
     return 1;
   }
   FILE* f = fopen(path, "rb");
@@ -121,9 +160,6 @@ static int fill_input_fp16(Qnn_Tensor_t* t, const char* path) {
   free(src);
   t->v2.clientBuf.data = dst;
   t->v2.clientBuf.dataSize = (uint32_t)(el * 2);
-  printf("[in ] %s rank=%u dims[0..2]=%u,%u,%u elems=%zu bytes=%u\n", t->v2.name, t->v2.rank,
-         t->v2.dimensions[0], t->v2.rank > 1 ? t->v2.dimensions[1] : 0, t->v2.rank > 2 ? t->v2.dimensions[2] : 0,
-         el, t->v2.clientBuf.dataSize);
   return 0;
 }
 static int alloc_output(Qnn_Tensor_t* t) {
@@ -133,9 +169,9 @@ static int alloc_output(Qnn_Tensor_t* t) {
   memset(buf, 0, el * isz);
   t->v2.clientBuf.data = buf;
   t->v2.clientBuf.dataSize = (uint32_t)(el * isz);
-  printf("[out] %s rank=%u dims[0..2]=%u,%u,%u elems=%zu dtype=%d bytes=%u\n", t->v2.name, t->v2.rank,
-         t->v2.dimensions[0], t->v2.rank > 1 ? t->v2.dimensions[1] : 0, t->v2.rank > 2 ? t->v2.dimensions[2] : 0,
-         el, t->v2.dataType, t->v2.clientBuf.dataSize);
+  printf("[out] %s type=%d dtype=%d ", t->v2.name, (int)t->v2.type, (int)t->v2.dataType);
+  print_dims(t);
+  printf(" elems=%zu bytes=%u\n", el, t->v2.clientBuf.dataSize);
   return 0;
 }
 static void dump_output(const Qnn_Tensor_t* t, const char* path) {
@@ -185,6 +221,9 @@ static void build_tensor(Qnn_Tensor_t* t, const char* name, const uint32_t* dims
   t->v2.isProduced = 0;
 }
 int main(int argc, char** argv) {
+  setvbuf(stdout, NULL, _IONBF, 0);
+  signal(SIGSEGV, onFatal); signal(SIGBUS, onFatal); signal(SIGILL, onFatal);
+  signal(SIGABRT, onFatal); signal(SIGFPE, onFatal);
   if (argc < 5) {
     fprintf(stderr,
             "usage:\n  %s lib <lib.so> <in.raw> <out.raw> [save_ctx.bin]\n"
@@ -202,88 +241,103 @@ int main(int argc, char** argv) {
     else if (!strcmp(le, "error")) lvl = QNN_LOG_LEVEL_ERROR;
   }
   double t0 = now_ms();
+  STAGE(ST_DLOPEN_HTP);
   void* hb = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
   if (!hb) { fprintf(stderr, "[ERR] dlopen libQnnHtp: %s\n", dlerror()); return 1; }
-  QnnInterface_t** (*getProviders)(void) =
-      (QnnInterface_t** (*)(void))dlsym(hb, "QnnInterface_getProviders");
+  GetProvidersFn_t getProviders = (GetProvidersFn_t)dlsym(hb, "QnnInterface_getProviders");
   if (!getProviders) { fprintf(stderr, "[ERR] dlsym getProviders: %s\n", dlerror()); return 1; }
+  STAGE(ST_GETPROV);
   QnnInterface_t** provs = getProviders();
+  if (!provs || !provs[0]) { fprintf(stderr, "[ERR] getProviders returned no providers\n"); return 1; }
   QnnInterface_t prov;
   bool found = false;
-  for (int i = 0; provs && provs[i]; i++) {
-    printf("[prov] %d: %s\n", i, provs[i]->providerName ? provs[i]->providerName : "(null)");
-    if (!found && provs[i]->providerName && !strncmp(provs[i]->providerName, "QnnHtp", 6)) {
-      prov = *provs[i];
-      found = true;
-    }
+  for (int i = 0; i < 8 && provs[i]; i++) {
+    const char* nm = provs[i]->providerName;
+    printf("[prov] %d: %s\n", i, nm ? nm : "(null)");
+    if (!found && nm && !strncmp(nm, "QnnHtp", 6)) { prov = *provs[i]; found = true; }
   }
   if (!found) { fprintf(stderr, "[ERR] no QnnHtp provider\n"); return 1; }
   QNN_INTERFACE_VER_TYPE* I = &prov.QNN_INTERFACE_VER_NAME;
   Qnn_LogHandle_t logHandle = NULL;
-  if (report("logCreate", I->logCreate(logcb, lvl, &logHandle))) return 1;
+  STAGE(ST_LOGCREATE);
+  if (report(I, "logCreate", I->logCreate(logcb, lvl, &logHandle))) return 1;
   Qnn_BackendHandle_t backend = NULL;
   const QnnBackend_Config_t* bcfgs[] = {NULL};
-  if (report("backendCreate", I->backendCreate(logHandle, bcfgs, &backend))) return 1;
+  STAGE(ST_BACKENDCREATE);
+  if (report(I, "backendCreate", I->backendCreate(logHandle, bcfgs, &backend))) return 1;
   Qnn_DeviceHandle_t device = NULL;
   const QnnDevice_Config_t* dcfgs[] = {NULL};
-  if (report("deviceCreate", I->deviceCreate(logHandle, dcfgs, &device))) return 1;
+  STAGE(ST_DEVICECREATE);
+  if (report(I, "deviceCreate(non-fatal)", I->deviceCreate(logHandle, dcfgs, &device))) device = NULL;
   Qnn_ContextHandle_t context = NULL;
   Qnn_GraphHandle_t graph = NULL;
   GraphInfoPtr_t* graphsInfo = NULL;
   uint32_t numGraphs = 0;
   const QnnContext_Config_t* ccfgs[] = {NULL};
   if (!strcmp(mode, "lib")) {
+    STAGE(ST_DLOPEN_MODEL);
     void* hm = dlopen(target, RTLD_NOW | RTLD_LOCAL);
     if (!hm) { fprintf(stderr, "[ERR] dlopen model: %s\n", dlerror()); return 1; }
     ComposeFn_t compose = (ComposeFn_t)dlsym(hm, "QnnModel_composeGraphs");
     if (!compose) { fprintf(stderr, "[ERR] dlsym composeGraphs: %s\n", dlerror()); return 1; }
-    if (report("contextCreate", I->contextCreate(backend, NULL, ccfgs, &context))) return 1;
-    // 三种配置布局依次尝试（封装层 getQnnGraphConfigFromInfo 的结构兼容；单图时 NULL 配置即可走默认）
-    GraphConfigInfoA_t a; a.graphName = "model"; a.graphConfigs = NULL;
-    GraphConfigInfoB_t b; b.graphConfigs = NULL; b.graphName = "model";
-    int rc = compose(backend, prov.QNN_INTERFACE_VER_NAME, context,
-                     (const GraphConfigInfoA_t* []){&a}, 1,
-                     &graphsInfo, &numGraphs, false, logcb, lvl);
-    printf("[compose] layoutA rc=%d graphs=%u\n", rc, numGraphs);
+    STAGE(ST_CONTEXTCREATE);
+    if (report(I, "contextCreate", I->contextCreate(backend, NULL, ccfgs, &context))) return 1;
+    // 依次尝试：无图配置 → name-first 结构 → configs-first 结构（后两种两字段均为合法指针，布局错位只不匹配、不崩）
+    QnnGraph_Config_t* dummyCfg = NULL;
+    CfgNameFirst_t a; a.graphName = "model"; a.graphConfigs = &dummyCfg;
+    CfgConfigsFirst_t b; b.graphConfigs = &dummyCfg; b.graphName = "model";
+    int rc = -1;
+    STAGE(ST_COMPOSE_NULL);
+    rc = compose(backend, prov.QNN_INTERFACE_VER_NAME, context, NULL, 0, &graphsInfo, &numGraphs, false, logcb, lvl);
+    printf("[compose] null-cfg rc=%d graphs=%u\n", rc, numGraphs);
     if (rc != 0 || !graphsInfo || !numGraphs) {
       graphsInfo = NULL; numGraphs = 0;
-      rc = compose(backend, prov.QNN_INTERFACE_VER_NAME, context,
-                   (const GraphConfigInfoB_t* []){&b}, 1,
-                   &graphsInfo, &numGraphs, false, logcb, lvl);
-      printf("[compose] layoutB rc=%d graphs=%u\n", rc, numGraphs);
+      STAGE(ST_COMPOSE_NAMEFIRST);
+      rc = compose(backend, prov.QNN_INTERFACE_VER_NAME, context, (const void*)&a, 1, &graphsInfo, &numGraphs, false, logcb, lvl);
+      printf("[compose] name-first rc=%d graphs=%u\n", rc, numGraphs);
     }
     if (rc != 0 || !graphsInfo || !numGraphs) {
       graphsInfo = NULL; numGraphs = 0;
-      rc = compose(backend, prov.QNN_INTERFACE_VER_NAME, context, NULL, 0,
-                   &graphsInfo, &numGraphs, false, logcb, lvl);
-      printf("[compose] nullcfg rc=%d graphs=%u\n", rc, numGraphs);
+      STAGE(ST_COMPOSE_CONFIGSFIRST);
+      rc = compose(backend, prov.QNN_INTERFACE_VER_NAME, context, (const void*)&b, 1, &graphsInfo, &numGraphs, false, logcb, lvl);
+      printf("[compose] configs-first rc=%d graphs=%u\n", rc, numGraphs);
     }
     if (rc != 0 || !graphsInfo || !numGraphs || !graphsInfo[0]) {
       fprintf(stderr, "[ERR] composeGraphs failed\n");
       return 1;
     }
+    STAGE(ST_GRAPHINFO);
     GraphInfo_t* gi = graphsInfo[0];
     printf("[graph] name=%s inputs=%u outputs=%u\n", gi->graphName ? gi->graphName : "?",
            gi->numInputTensors, gi->numOutputTensors);
+    if (!gi->numInputTensors || !gi->numOutputTensors) { fprintf(stderr, "[ERR] no io tensors\n"); return 1; }
+    STAGE(ST_FILLINPUT);
     for (uint32_t i = 0; i < gi->numInputTensors; i++)
       if (fill_input_fp16(&gi->inputTensors[i], inRaw)) return 1;
+    STAGE(ST_ALLOCOUTPUT);
     for (uint32_t i = 0; i < gi->numOutputTensors; i++)
       if (alloc_output(&gi->outputTensors[i])) return 1;
     double tf = now_ms();
-    if (report("graphFinalize", I->graphFinalize(gi->graph, NULL, NULL))) return 1;
+    STAGE(ST_FINALIZE);
+    if (report(I, "graphFinalize", I->graphFinalize(gi->graph, NULL, NULL))) return 1;
     printf("[finalize] %.0f ms\n", now_ms() - tf);
     double te = now_ms();
-    if (report("graphExecute",
+    STAGE(ST_EXECUTE);
+    if (report(I, "graphExecute",
                I->graphExecute(gi->graph, gi->inputTensors, gi->numInputTensors,
                                gi->outputTensors, gi->numOutputTensors, NULL, NULL))) return 1;
     printf("[execute] %.1f ms\n", now_ms() - te);
+    STAGE(ST_DUMP);
     dump_output(&gi->outputTensors[0], outRaw);
     if (argc > 5 && argv[5][0]) {
-      size_t bsize = 0;
-      if (report("contextGetBinarySize", I->contextGetBinarySize(context, &bsize))) return 1;
-      void* buf = malloc(bsize);
-      size_t written = 0;
-      if (report("contextGetBinary", I->contextGetBinary(context, buf, bsize, &written))) return 1;
+      size_t bsize = 0, written = 0;
+      STAGE(ST_GETBINSIZE);
+      if (report(I, "contextGetBinarySize", I->contextGetBinarySize(context, &bsize))) return 1;
+      printf("[ctx] binary size %zu bytes\n", bsize);
+      void* buf = malloc(bsize ? bsize : 1);
+      STAGE(ST_GETBIN);
+      if (report(I, "contextGetBinary", I->contextGetBinary(context, buf, bsize, &written))) return 1;
+      STAGE(ST_SAVECTX);
       FILE* f = fopen(argv[5], "wb");
       if (!f) { perror(argv[5]); return 1; }
       fwrite(buf, 1, written, f);
@@ -291,19 +345,23 @@ int main(int argc, char** argv) {
       printf("[ctx] saved %s (%zu bytes)\n", argv[5], written);
     }
   } else {
+    STAGE(ST_BIN_READ);
     FILE* f = fopen(target, "rb");
     if (!f) { perror(target); return 1; }
     fseek(f, 0, SEEK_END);
     size_t bsize = (size_t)ftell(f);
     fseek(f, 0, SEEK_SET);
-    void* buf = malloc(bsize);
+    void* buf = malloc(bsize ? bsize : 1);
     if (fread(buf, 1, bsize, f) != bsize) { fprintf(stderr, "[ERR] short read %s\n", target); return 1; }
     fclose(f);
     printf("[bin] %s (%zu bytes)\n", target, bsize);
-    if (report("contextCreateFromBinary",
-               I->contextCreateFromBinary(backend, device, ccfgs, buf, bsize, &context, NULL))) return 1;
     if (argc < 10) { fprintf(stderr, "[ERR] bin mode needs graphName inName inDims outName outDims\n"); return 2; }
-    if (report("graphRetrieve", I->graphRetrieve(context, argv[5], &graph))) return 1;
+    STAGE(ST_BIN_CREATE);
+    if (report(I, "contextCreateFromBinary",
+               I->contextCreateFromBinary(backend, device, ccfgs, buf, bsize, &context, NULL))) return 1;
+    STAGE(ST_BIN_RETRIEVE);
+    if (report(I, "graphRetrieve", I->graphRetrieve(context, argv[5], &graph))) return 1;
+    STAGE(ST_BIN_TENSORS);
     uint32_t ind[8], oud[8], inr, outr;
     parse_dims(argv[7], ind, &inr);
     parse_dims(argv[9], oud, &outr);
@@ -313,8 +371,10 @@ int main(int argc, char** argv) {
     if (fill_input_fp16(&tin, inRaw)) return 1;
     if (alloc_output(&tout)) return 1;
     double te = now_ms();
-    if (report("graphExecute", I->graphExecute(graph, &tin, 1, &tout, 1, NULL, NULL))) return 1;
+    STAGE(ST_BIN_EXECUTE);
+    if (report(I, "graphExecute", I->graphExecute(graph, &tin, 1, &tout, 1, NULL, NULL))) return 1;
     printf("[execute] %.1f ms\n", now_ms() - te);
+    STAGE(ST_BIN_DUMP);
     dump_output(&tout, outRaw);
   }
   printf("RUNNER_OK total=%.0f ms\n", now_ms() - t0);
