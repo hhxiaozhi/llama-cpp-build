@@ -1,18 +1,13 @@
-// qnn_runner.c —— 自写 QNN 加载器 v5（bionic, aarch64, QNN 2.40 头文件）
-// v5 修正（相对 v4）：
-//   1) HTP 性能投票：deviceCreate 后经 deviceGetInfrastructure 拿 QnnHtpDevice_PerfInfrastructure_t，
-//      createPowerConfigId + setPowerConfig(BURST, rpcControlLatency=100)——net-run/ctxgen 默认都做这一步；
-//      不投票时 DSP 处于低功耗/未激活态，graph prepare 的 FastRPC 报 6020（transport layer 错误）。
-//   2) 错误路径 _exit：出错后直接退出，避免清理阶段崩溃干扰诊断。
-//   3) 输入注意：raw 必须按图张量布局提供（本 tiny 图输入为 NHWC [1,32,32,3]）。
-//   lib 模式: dlopen 模型库 → QnnModel_composeGraphs（补丁库自动跳过节点预检）→ 设输入(fp32→fp16)
-//             → graphFinalize → graphExecute → 存输出（可选保存 context binary）
-//   bin 模式: contextCreateFromBinary → graphRetrieve → 设输入 → graphExecute → 存输出
+// qnn_runner.c —— 自写 QNN 加载器 v6（bionic, aarch64, QNN 2.40 头文件）
+// 相对 v5：perf 投票按设备头文件原文签名（createPowerConfigId(deviceId, coreId, &id)、setPowerConfig(id, cfgs**)，
+// PowerConfig_t = option + union；deviceGetInfrastructure 入参为 QnnDevice_Infrastructure_t*，perf 成员名在落盘时
+// 按设备 QnnDevice.h 原文替换占位符 @@PERF@@）；工作流补 -I$INC/QNN -I$INC/QNN/HTP。
+// 保持：无缓冲 stdout + stderr 阶段标记；compose 依次尝试无配置/两种结构布局；错误 _exit；
+// 输入 raw 须按图张量布局（本 tiny 为 NHWC [1,32,32,3]），fp32→fp16；输出按张量类型原样落盘。
 // 用法:
 //   qnn_runner lib <lib.so>  <in.raw> <out.raw> [save_ctx.bin]
 //   qnn_runner bin <ctx.bin> <in.raw> <out.raw> <graphName> <inName> <inDims> <outName> <outDims>
-//   dims 形如 1,32,32,3；输入 raw 为 fp32（自动转 fp16），输出按张量数据类型原样落盘（fp16）
-// 环境变量 QNR_LOG=verbose|info|warn|error 控制后端日志级别（默认 warn）
+//   dims 形如 1,32,32,3；QNR_LOG=verbose|info|warn|error（默认 warn）
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,7 +30,6 @@
 #include "QNN/HTP/QnnHtpDevice.h"
 #include "QNN/HTP/QnnHtpPerfInfrastructure.h"
 
-// 封装层结构（share/QNN/converter/jni/QnnWrapperUtils.hpp），与生成库 ABI 一致
 typedef struct { const char* graphName; const QnnGraph_Config_t** graphConfigs; } CfgNameFirst_t;
 typedef struct { const QnnGraph_Config_t** graphConfigs; const char* graphName; } CfgConfigsFirst_t;
 typedef struct {
@@ -73,7 +67,6 @@ static void onFatal(int sig) {
   raise(sig);
 }
 #define STAGE(id) do { g_stage = (id); fprintf(stderr, "[stage] %s\n", kStages[id]); } while (0)
-
 static void die(int rc) {
   fflush(stdout);
   fprintf(stderr, "[exit] rc=%d\n", rc);
@@ -89,7 +82,6 @@ static void logcb(const char* fmt, QnnLog_Level_t level, uint64_t timestamp, va_
   fputc('\n', stdout);
   fflush(stdout);
 }
-// 4096 对齐分配（posix_memalign 自 API 17 可用）
 static void* aalloc(size_t n) {
   void* p = NULL;
   size_t sz = ((n + 4095) / 4096) * 4096;
@@ -149,7 +141,6 @@ static void print_dims(const Qnn_Tensor_t* t) {
          t->v2.rank > 0 ? t->v2.dimensions[0] : 0u, t->v2.rank > 1 ? t->v2.dimensions[1] : 0u,
          t->v2.rank > 2 ? t->v2.dimensions[2] : 0u);
 }
-// 读 fp32 raw → 按 fp16 填充 clientBuf；返回 0 成功
 static int fill_input_fp16(Qnn_Tensor_t* t, const char* path) {
   size_t el = tensor_elems(t), isz = itemsize(t->v2.dataType);
   printf("[in ] %s type=%d dtype=%d ", t->v2.name, (int)t->v2.type, (int)t->v2.dataType);
@@ -214,7 +205,6 @@ static void build_tensor(Qnn_Tensor_t* t, const char* name, const uint32_t* dims
   t->v2.type = type;
   t->v2.dataFormat = QNN_TENSOR_DATA_FORMAT_DENSE;
   t->v2.dataType = QNN_DATATYPE_FLOAT_16;
-  // 位置化初始化（与生成的 model.cpp 同款写法，不依赖字段名）
   Qnn_QuantizeParams_t qp = { QNN_DEFINITION_UNDEFINED,
                               QNN_QUANTIZATION_ENCODING_UNDEFINED,
                               { .scaleOffsetEncoding = { .scale = 0.0f, .offset = 0 } } };
@@ -229,6 +219,30 @@ static void build_tensor(Qnn_Tensor_t* t, const char* name, const uint32_t* dims
   t->v2.clientBuf.dataSize = 0;
   t->v2.isDynamicDimensions = NULL;
   t->v2.isProduced = 0;
+}
+// HTP 性能投票（签名取自设备 2.40 头文件原文）：deviceId/coreId 取 0，RPC 控制延迟 100us
+static void perf_vote(QNN_INTERFACE_VER_TYPE* I, Qnn_DeviceHandle_t device) {
+  STAGE(ST_PERF);
+  QnnDevice_Infrastructure_t infra = QNN_DEVICE_INFRASTRUCTURE_INIT;
+  Qnn_ErrorHandle_t gi = I->deviceGetInfrastructure(device, &infra);
+  printf("[perf] getInfrastructure rc=0x%08x\n", (unsigned)gi);
+  if (gi != QNN_SUCCESS) return;
+  QnnHtpDevice_PerfInfrastructure_t* pi = &infra.htpPerfInfrastructure;
+  if (!pi->createPowerConfigId || !pi->setPowerConfig) {
+    printf("[perf] perf infra fn null (create=%p set=%p)\n", (void*)pi->createPowerConfigId, (void*)pi->setPowerConfig);
+    return;
+  }
+  uint32_t cfgId = 0;
+  Qnn_ErrorHandle_t ce = pi->createPowerConfigId(0u, 0u, &cfgId);
+  printf("[perf] createPowerConfigId rc=0x%08x id=%u\n", (unsigned)ce, cfgId);
+  if (ce != QNN_SUCCESS) return;
+  QnnHtpPerfInfrastructure_PowerConfig_t pc;
+  memset(&pc, 0, sizeof(pc));
+  pc.option                  = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+  pc.rpcControlLatencyConfig = 100u;
+  const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&pc, NULL};
+  Qnn_ErrorHandle_t se = pi->setPowerConfig(cfgId, cfgs);
+  printf("[perf] setPowerConfig(rpc_control_latency=100) rc=0x%08x\n", (unsigned)se);
 }
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -271,7 +285,7 @@ int main(int argc, char** argv) {
     const char* nm = provs[i]->providerName;
     printf("[prov] %u: %s core=%u.%u\n", i, nm ? nm : "(null)",
            provs[i]->apiVersion.coreApiVersion.major, provs[i]->apiVersion.coreApiVersion.minor);
-    if (!found && nm && !strncmp(nm, "QnnHtp", 6)) { prov = *provs[i]; found = true; }
+    if (!found && nm && !strncmp(nm, "HTP", 3)) { prov = *provs[i]; found = true; }
   }
   if (!found) { prov = *provs[0]; found = true; }
   QNN_INTERFACE_VER_TYPE* I = &prov.QNN_INTERFACE_VER_NAME;
@@ -286,31 +300,7 @@ int main(int argc, char** argv) {
   const QnnDevice_Config_t* dcfgs[] = {NULL};
   STAGE(ST_DEVICECREATE);
   if (report(I, "deviceCreate(non-fatal)", I->deviceCreate(logHandle, dcfgs, &device))) device = NULL;
-  // ---- HTP 性能投票（关键修正）：net-run/ctxgen 默认 burst；不投票时 DSP 低功耗态下
-  //      graph prepare 的 FastRPC 报 6020（transport layer 错误）。
-  if (device) {
-    STAGE(ST_PERF);
-    QnnDevice_Infrastructure_t infra;
-    memset(&infra, 0, sizeof(infra));
-    Qnn_ErrorHandle_t gi = I->deviceGetInfrastructure(device, QNN_DEVICE_INFRASTRUCTURE_TYPE_PERF, &infra);
-    if (gi == QNN_SUCCESS && infra.htpPerfInfrastructure.createPowerConfigId) {
-      QnnHtpDevice_PerfConfig_t perfCfg = NULL;
-      uint32_t powerCfgId = 0;
-      Qnn_ErrorHandle_t ce =
-          infra.htpPerfInfrastructure.createPowerConfigId(device, perfCfg, &powerCfgId);
-      if (ce == QNN_SUCCESS) {
-        QnnHtpPerfInfrastructure_PowerConfig_t pc = { QNN_HTP_PERF_PROFILE_BURST, 100u, 0u };
-        Qnn_ErrorHandle_t se = 1;
-        if (infra.htpPerfInfrastructure.setPowerConfig)
-          se = infra.htpPerfInfrastructure.setPowerConfig(device, perfCfg, powerCfgId, pc);
-        printf("[perf] burst vote rc=0x%08x\n", (unsigned)se);
-      } else {
-        printf("[perf] createPowerConfigId rc=0x%08x (non-fatal)\n", (unsigned)ce);
-      }
-    } else {
-      printf("[perf] getInfrastructure rc=0x%08x (non-fatal)\n", (unsigned)gi);
-    }
-  }
+  if (device) perf_vote(I, device);
   Qnn_ContextHandle_t context = NULL;
   Qnn_GraphHandle_t graph = NULL;
   GraphInfoPtr_t* graphsInfo = NULL;
@@ -324,7 +314,6 @@ int main(int argc, char** argv) {
     if (!compose) { fprintf(stderr, "[ERR] dlsym composeGraphs: %s\n", dlerror()); die(1); }
     STAGE(ST_CONTEXTCREATE);
     if (report(I, "contextCreate", I->contextCreate(backend, NULL, ccfgs, &context))) die(1);
-    // 依次尝试：无图配置 → name-first 结构 → configs-first 结构
     QnnGraph_Config_t* dummyCfg = NULL;
     CfgNameFirst_t a; a.graphName = "model"; a.graphConfigs = &dummyCfg;
     CfgConfigsFirst_t b; b.graphConfigs = &dummyCfg; b.graphName = "model";
