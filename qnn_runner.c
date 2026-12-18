@@ -1,4 +1,6 @@
-// qnn_runner.c —— 自写 QNN 加载器 v9c（bionic, aarch64, QNN 2.40 头文件）
+// qnn_runner.c —— 自写 QNN 加载器 v10（bionic, aarch64, QNN 2.40 头文件）
+// v10：bin 模式新增 QNR_IN_DIR / QNR_OUT_DIR —— 每个输入张量从 <in_dir>/<名字>.raw 读 fp32（文件名 = 张量名中非字母数字下划线替换为 _），
+//       每个输出张量写成 fp32 raw 到 <out_dir>/<名字>.raw（用于多输入段与 NPU 链式推理）；未设置时行为同 v9c（单文件）。
 // v9c（bin 模式，按设备 System 头文件取证结果硬编码）：
 //   dlopen libQnnSystem → QnnSystemInterface_getProviders(&sps,&n) → systemContextCreate(&sysCtx)
 //   → systemContextGetBinaryInfo(sysCtx, buf, size, &binfo, &biSize)
@@ -19,6 +21,7 @@
 #include <string.h>
 #include <signal.h>
 #include <time.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <dlfcn.h>
 #include "QNN/QnnLog.h"
@@ -204,6 +207,31 @@ static void dump_output(const Qnn_Tensor_t* t, const char* path) {
     for (int i = 0; i < 5 && (size_t)i < tensor_elems(t); i++) printf(" %.5f", f16_to_f32(h[i]));
     printf("\n");
   }
+}
+static const char* sanitize_name(const char* s) {   // static buffer（最近一次调用有效）
+  static char buf[256];
+  size_t j = 0;
+  for (size_t i = 0; s && s[i] && j + 1 < sizeof(buf); i++)
+    buf[j++] = (isalnum((unsigned char)s[i]) || s[i] == '_') ? s[i] : '_';
+  buf[j] = 0;
+  return buf;
+}
+static void dump_output_fp32(const Qnn_Tensor_t* t, const char* path) {   // bin 模式（QNR_OUT_DIR）：fp16 → fp32 raw
+  size_t el = tensor_elems(t);
+  FILE* f = fopen(path, "wb");
+  if (!f) { perror(path); return; }
+  if (t->v2.dataType == QNN_DATATYPE_FLOAT_16) {
+    const uint16_t* h = (const uint16_t*)t->v2.clientBuf.data;
+    float* dst = malloc(el * 4);
+    if (!dst) { fclose(f); fprintf(stderr, "[ERR] oom\n"); return; }
+    for (size_t i = 0; i < el; i++) dst[i] = f16_to_f32(h[i]);
+    fwrite(dst, 4, el, f);
+    free(dst);
+  } else {
+    fwrite(t->v2.clientBuf.data, 1, t->v2.clientBuf.dataSize, f);
+  }
+  fclose(f);
+  printf("[dump] %s (fp32, %zu elems)\n", path, el);
 }
 static int perf_apply(QnnHtpDevice_PerfInfrastructure_t* pi, uint32_t cfgId,
                       const QnnHtpPerfInfrastructure_PowerConfig_t** cfgs, const char* tag) {
@@ -476,8 +504,13 @@ int main(int argc, char** argv) {
     STAGE(ST_BIN_TENSORS);
     if (selNin > 8) selNin = 8;
     if (selNout > 8) selNout = 8;
-    for (uint32_t i = 0; i < selNin; i++)
-      if (fill_input_fp16(&selIn[i], inRaw)) die(1);
+    const char* inDir = getenv("QNR_IN_DIR");   // bin 模式：每个输入从 <in_dir>/<名字>.raw 读（fp32）
+    for (uint32_t i = 0; i < selNin; i++) {
+      char path[1024];
+      if (inDir) snprintf(path, sizeof(path), "%s/%s.raw", inDir, sanitize_name(selIn[i].v2.name));
+      else snprintf(path, sizeof(path), "%s", inRaw);
+      if (fill_input_fp16(&selIn[i], path)) die(1);
+    }
     for (uint32_t i = 0; i < selNout; i++)
       if (alloc_output(&selOut[i])) die(1);
     STAGE(ST_BIN_CREATE);
@@ -490,7 +523,16 @@ int main(int argc, char** argv) {
     if (report(I, "graphExecute", I->graphExecute(graph, selIn, selNin, selOut, selNout, NULL, NULL))) die(1);
     printf("[execute] %.1f ms\n", now_ms() - te);
     STAGE(ST_BIN_DUMP);
-    dump_output(&selOut[0], outRaw);
+    const char* outDir = getenv("QNR_OUT_DIR");  // bin 模式：每个输出写 fp32 raw 到 <out_dir>/<名字>.raw
+    if (outDir) {
+      for (uint32_t i = 0; i < selNout; i++) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s.raw", outDir, sanitize_name(selOut[i].v2.name));
+        dump_output_fp32(&selOut[i], path);
+      }
+    } else {
+      dump_output(&selOut[0], outRaw);
+    }
     if (S->systemContextFree) S->systemContextFree(sysCtx);
   }
   printf("RUNNER_OK total=%.0f ms\n", now_ms() - t0);
