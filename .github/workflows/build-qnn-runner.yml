@@ -1,0 +1,56 @@
+name: Build qnn_runner (custom QNN loader, aarch64-android)
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      QVER: "2.40.0.251030"
+      ZIPMIN: 1300000000
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download toolkit (resumable; only headers are used)
+        run: |
+          dl() {
+            url=$1; out=$2; min=$3
+            for i in 1 2 3 4 5 6; do
+              curl -sSL --retry 3 --max-time 1800 -C - -o "$out" "$url" 2>/dev/null || true
+              sz=$(stat -c%s "$out" 2>/dev/null || echo 0)
+              [ "$sz" -gt "$min" ] && return 0
+              sleep 3
+            done
+            return 1
+          }
+          dl "https://huggingface.co/csukuangfj/qnn-toolkit/resolve/main/v${QVER}.zip" "v${QVER}.zip" "$ZIPMIN" \
+            || dl "https://hf-mirror.com/csukuangfj/qnn-toolkit/resolve/main/v${QVER}.zip" "v${QVER}.zip" "$ZIPMIN"
+          z=$(stat -c%s "v${QVER}.zip" 2>/dev/null || echo 0)
+          echo "toolkit zip: $z bytes"
+          [ "$z" -gt "$ZIPMIN" ] || { echo "download incomplete"; exit 1; }
+
+      - name: Unzip headers only
+        run: |
+          unzip -q "v${QVER}.zip" "qairt/${QVER}/include/*" && rm -f "v${QVER}.zip"
+          ls "qairt/${QVER}/include/QNN/QnnInterface.h" && echo HEADERS_OK
+
+      - name: Compile qnn_runner with NDK
+        run: |
+          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | head -n 1)
+          [ -n "$NDK" ] || { echo NDK_NOT_FOUND; ls /usr/local/lib/android/sdk 2>/dev/null; exit 1; }
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          [ -x "$CLANG" ] || { echo CLANG_NOT_FOUND; exit 1; }
+          INC="$GITHUB_WORKSPACE/qairt/${QVER}/include"
+          echo "NDK: $NDK"
+          "$CLANG" -O2 -std=c11 -Wall -o qnn_runner qnn_runner.c -I"$INC" -ldl 2>&1 | tail -n 30
+          ls -la qnn_runner
+          echo "interp=$(readelf -l qnn_runner | awk -F: '/interpreter/{print $2}' | tr -d ' ]' | cut -c1-40)"
+          readelf -d qnn_runner | grep NEEDED || true
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" qnn_runner
+          ls -la qnn_runner
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: qnn-runner
+          path: qnn_runner
