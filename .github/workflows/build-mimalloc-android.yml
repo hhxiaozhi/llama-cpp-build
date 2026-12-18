@@ -11,19 +11,34 @@ jobs:
           wget -q https://dl.google.com/android/repository/android-ndk-r25c-linux.zip
           unzip -q android-ndk-r25c-linux.zip
           echo "NDK=$GITHUB_WORKSPACE/android-ndk-r25c" >> $GITHUB_ENV
-      - name: Clone mimalloc
+
+      - name: Download mimalloc source (release tarball, no git)
         run: |
-          git clone --depth 1 https://github.com/mimalloc/mimalloc mimalloc
+          for u in \
+            "https://github.com/mimalloc/mimalloc/archive/refs/tags/v2.2.4.tar.gz" \
+            "https://github.com/mimalloc/mimalloc/archive/refs/tags/v2.2.2.tar.gz" \
+            "https://github.com/mimalloc/mimalloc/archive/refs/tags/v2.1.2.tar.gz" \
+            "https://github.com/mimalloc/mimalloc/archive/refs/heads/master.tar.gz"; do
+            if curl -fsSL --retry 3 --max-time 120 -o mimalloc.tar.gz "$u"; then
+              echo "src: $u"; break
+            fi
+          done
+          [ -s mimalloc.tar.gz ] || { echo SRC_DOWNLOAD_FAILED; exit 1; }
+          tar xzf mimalloc.tar.gz
+          mv mimalloc-* mimalloc
           echo "MI=$GITHUB_WORKSPACE/mimalloc" >> $GITHUB_ENV
+
       - name: Build shared override library
         run: |
           mkdir -p "$MI/out" && cd "$MI/out"
           cmake -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
                 -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
                 -DMI_OVERRIDE=ON -DMI_BUILD_SHARED=ON -DMI_BUILD_STATIC=OFF \
-                -DMI_BUILD_OBJECT=OFF -DMI_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release ..
+                -DMI_BUILD_OBJECT=OFF -DMI_BUILD_TESTS=OFF -DMI_BUILD_BENCHMARKS=OFF \
+                -DCMAKE_BUILD_TYPE=Release ..
           cmake --build . -j"$(nproc)"
           ls -la libmimalloc.so
+
       - name: Verify and strip
         run: |
           cd "$MI/out"
@@ -32,6 +47,7 @@ jobs:
           readelf --dyn-syms -W libmimalloc.so | awk '$4=="FUNC" && $7!="UND" {print $8}' | grep -x -E 'malloc|free|calloc|realloc' | sort -u
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" libmimalloc.so
           ls -la libmimalloc.so
+
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
