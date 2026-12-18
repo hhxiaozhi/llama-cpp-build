@@ -151,8 +151,9 @@ jobs:
           NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | head -n 1)
           [ -n "$NDK" ] || { echo NDK_NOT_FOUND; ls /usr/local/lib/android/sdk 2>/dev/null; exit 1; }
           export ANDROID_NDK_ROOT="$NDK" ANDROID_NDK_HOME="$NDK" ANDROID_NDK="$NDK"
+          export PATH="$NDK:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           echo "NDK: $NDK"
-          qnn-model-lib-generator -c model.cpp -b model.bin -l tiny -o . -t aarch64-android 2>&1 | tail -n 12
+          qnn-model-lib-generator -c model.cpp -b model.bin -l tiny -o . -t aarch64-android 2>&1 | tail -n 40
           SO=$(find . -name 'libtiny.so' | head -n 1)
           [ -s "$SO" ] || { echo TINY_LIB_MISSING; find . -maxdepth 3 -type f | head -n 20; exit 1; }
           mkdir -p dist
