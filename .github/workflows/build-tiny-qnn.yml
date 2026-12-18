@@ -9,6 +9,15 @@ jobs:
       QVER: "2.40.0.251030"
       ZIPMIN: 1300000000
     steps:
+      - name: Install runtime libs (LLVM + libpython) for the converter
+        run: |
+          sudo apt-get update -qq
+          for p in libc++1 libc++abi1 libc++1-14 libc++abi1-14 libunwind-18 libunwind-17 libunwind-16 libunwind-15 libunwind-14 libpython3.10 python3-venv libstdc++6 libgcc-s1 zlib1g patchelf; do
+            if sudo apt-get install -y -qq "$p" >/dev/null 2>&1; then echo "installed $p"; else echo "not available: $p"; fi
+          done
+          echo "--- runtime libs now present ---"
+          ldconfig -p | grep -E 'libc\+\+\.so\.1|libc\+\+abi\.so\.1|libunwind\.so\.1|libpython3\.10' || echo "(none found)"
+
       - name: Download toolkit (resumable)
         run: |
           dl() {
