@@ -1,0 +1,515 @@
+name: Convert Qwen3.5-9B vision tower to QNN (HTP v68)
+
+on:
+  workflow_dispatch:
+    inputs:
+      grid_p:
+        description: "Patches per side (16px each). 28 = 448px input, 28x28 grid, 196 tokens; 48 = 768px, 48x48 grid, 576 tokens (native pos-emb grid)"
+        required: true
+        default: "28"
+      split_after:
+        description: "2-part split boundary K (part1 = blocks 0..K-1 + patch/pos embed, part2 = blocks K..26 + post LN + merger). 0 = no split"
+        required: true
+        default: "15"
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  convert:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      QVER: "2.40.0.251030"
+      ZIPMIN: 1390000000
+      GGUFMIN: 918000000
+      W: /tmp/qwork
+      P: ${{ inputs.grid_p }}
+      SPLITK: ${{ inputs.split_after }}
+      TAG: q35v-r${{ github.run_number }}
+    steps:
+      - name: Environment (work dir on the disk with more free space)
+        run: |
+          nproc; free -h; df -h / /mnt
+          AV_M=$(df --output=avail -B1 /mnt | tail -n1 | tr -dc '0-9')
+          AV_R=$(df --output=avail -B1 / | tail -n1 | tr -dc '0-9')
+          if [ "${AV_M:-0}" -ge "${AV_R:-0}" ]; then BASE=/mnt/qwork; AV=$AV_M; else BASE=/tmp/qwork_root; AV=$AV_R; fi
+          sudo mkdir -p "$BASE" && sudo chown "$USER" "$BASE"
+          sudo rm -rf /tmp/qwork && sudo ln -s "$BASE" /tmp/qwork
+          echo "workdir on $BASE, free $((AV / 1000000000))GB"
+          echo "toolkit version: ${QVER} (zip must be > ${ZIPMIN} bytes); mmproj gguf must be > ${GGUFMIN} bytes"
+          python3 --version
+
+      - name: Install runtime libs (LLVM + libpython) for the converter
+        run: |
+          sudo apt-get update -qq
+          for p in libc++1 libc++abi1 libc++1-14 libc++abi1-14 libunwind-18 libunwind-17 libunwind-16 libunwind-15 libunwind-14 libpython3.10 python3-venv libstdc++6 libgcc-s1 patchelf; do
+            if sudo apt-get install -y -qq "$p" >/dev/null 2>&1; then echo "installed $p"; else echo "not available: $p"; fi
+          done
+          echo "--- runtime libs now present ---"
+          ldconfig -p | grep -E 'libc\+\+\.so\.1|libc\+\+abi\.so\.1|libunwind\.so\.1|libpython3\.10' || echo "(none found)"
+
+      - name: Download toolkit and GGUF mmproj (parallel, resumable)
+        run: |
+          cd "$W"
+          dl() {
+            url=$1; out=$2; min=$3
+            for i in $(seq 1 8); do
+              curl -sSL --retry 3 -C - -f -o "$out" "$url" || true
+              sz=$(stat -c%s "$out" 2>/dev/null || echo 0)
+              if [ "$sz" -gt "$min" ]; then echo "ok $out $sz bytes"; return 0; fi
+              echo "retry $i $out ($sz)"; sleep 10
+            done
+            echo "FAILED $out"; return 1
+          }
+          dl "https://huggingface.co/csukuangfj/qnn-toolkit/resolve/main/v${QVER}.zip" "v${QVER}.zip" "$ZIPMIN" &
+          dl "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf" mmproj-F16.gguf "$GGUFMIN" &
+          wait || true
+          z=$(stat -c%s "v${QVER}.zip" 2>/dev/null || echo 0)
+          g=$(stat -c%s mmproj-F16.gguf 2>/dev/null || echo 0)
+          echo "zip=$z gguf=$g"
+          [ "$z" -gt "$ZIPMIN" ] && [ "$g" -gt "$GGUFMIN" ] || { echo "download incomplete"; exit 1; }
+
+      - name: Unzip toolkit and drop unused platform dirs
+        run: |
+          cd "$W"
+          unzip -q "v${QVER}.zip" && rm -f "v${QVER}.zip"
+          cd "qairt/${QVER}"
+          echo "--- lib platforms before cleanup ---"
+          ls lib | tr '\n' ' '; echo
+          for d in lib/*/; do
+            case "$d" in
+              lib/aarch64-android/|lib/x86_64-linux-clang/|lib/python/|lib/hexagon-*) ;;
+              *) rm -rf "$d" ;;
+            esac
+          done
+          rm -rf bin/windows* docs examples 2>/dev/null || true
+          echo "--- lib platforms after cleanup ---"
+          ls lib | tr '\n' ' '; echo
+          echo "--- aarch64-android v68 ---"
+          ls lib/aarch64-android | grep -i -E 'v68|libQnnHtp\.so|libQnnSystem\.so' | tr '\n' ' ' || true
+          echo
+          echo "--- android host tools ---"
+          ls bin/aarch64-android 2>/dev/null | tr '\n' ' ' || true
+          echo
+          du -sh "$W/qairt/${QVER}"
+          df -h "$W" | tail -n 1
+
+      - name: Linux dependencies for the toolkit
+        run: |
+          cd "$W/qairt/${QVER}/bin"
+          yes | sudo ./check-linux-dependency.sh >/tmp/dep.log 2>&1 || true
+          tail -n 5 /tmp/dep.log || true
+
+      - name: Python dependencies (system python 3.10, verified onnxruntime)
+        run: |
+          python3 --version
+          python3 -m pip --version >/dev/null 2>&1 || sudo apt-get install -y -qq python3-pip
+          python3 -m pip install --upgrade pip >/dev/null 2>&1 || true
+          python3 -m pip install "numpy<2" "onnx==1.17.0" "protobuf==3.20.3" pyyaml mock packaging six tabulate typing-extensions psutil pydantic rich \
+            opencv-python-headless pandas scipy scikit-optimize optuna plotly xlsxwriter pytest paramiko pathlib2 2>&1 | tail -n 2
+          python3 -m pip install "onnxruntime>=1.17" 2>&1 | tail -n 3
+          python3 -c "import onnxruntime as o; print('MAIN_ORT_OK', o.__version__)" || { echo "MAIN_ORT_INSTALL_FAILED"; exit 1; }
+
+      - name: Functional precheck (import the converter frontend, onnx version ladder)
+        run: |
+          cd "$W/qairt/${QVER}"
+          source bin/envsetup.sh
+          export PYTHONPATH="$PWD/lib/python:${PYTHONPATH:-}"
+          IMP='from qti.aisw.converters.onnx import OnnxConverterFrontend; print("CONVERTER_IMPORT_OK")'
+          try_import() {
+            if python3 -c "$IMP" 2>/tmp/imp.err; then return 0; fi
+            if grep -q 'libpython3' /tmp/imp.err; then
+              echo "removing DT_NEEDED libpython from bundled extensions (patchelf)"
+              find lib/python -name '*.so*' -print0 | xargs -0 -r -n1 patchelf --remove-needed libpython3.10.so.1.0 2>/dev/null || true
+              if python3 -c "$IMP" 2>/tmp/imp.err; then return 0; fi
+            fi
+            return 1
+          }
+          OK=0
+          if try_import; then
+            echo "precheck: converter imports fine with onnx $(python3 -c 'import onnx;print(onnx.__version__)')"
+            OK=1
+          else
+            echo "--- first import failed ---"
+            tail -n 6 /tmp/imp.err || true
+            for v in 1.14.1 1.12.0 1.10.1; do
+              echo "--- retry with onnx==$v ---"
+              python3 -m pip install -q "onnx==$v" 2>&1 | tail -n 2 || true
+              if try_import; then echo "precheck: converter imports fine with onnx $v"; OK=1; break; fi
+              tail -n 4 /tmp/imp.err || true
+            done
+          fi
+          [ "$OK" = 1 ] || { echo "CONVERTER_IMPORT_FAILED"; exit 1; }
+
+      - name: Rebuild vision ONNX from GGUF weights (whole + 2-part split)
+        run: |
+          cat > "$W/q35_build_onnx.py" <<'PY'
+          #!/usr/bin/env python3
+          # q35_build_onnx.py -- rebuild the Qwen3.5-9B vision tower ONNX from mmproj-F16.gguf weights (fixed grid; optional 2-part split)
+          # usage: q35_build_onnx.py <mmproj.gguf> <P> <out_dir> [--debug-outputs] [--split-after K]
+          #   P = patches per side: 28 -> 448px input, 784 patches, 196 tokens; 48 -> 768px, 2304 patches, 576 tokens
+          #   --debug-outputs : whole model only; extra outputs inp_pos (after pos-embed add) and premerge (after post LN)
+          #   --split-after K : write only NAME_p1.onnx (pixel_values -> bdry = hidden state after block K-1, incl. patch/pos embed)
+          #                     and NAME_p2.onnx (bdry -> embd = blocks K..26 + post LN + merger); K in 1..26
+          #   Graph matches llama.cpp mtmd qwen3vl (token order = HF block order). Ops used:
+          #     Gemm/MatMul/Add/Sub/Mul/Div/Sqrt/ReduceMean/Softmax/Reshape/Transpose/Concat/Slice/Tanh (+Identity only in debug mode)
+          #   Weights F32 (F16->F32 lossless), external data in <NAME>.onnx.data; opset 17, IR 8; graph name "model"
+          import sys, os, struct, time, collections
+          import numpy as np
+          import onnx
+          from onnx import helper, numpy_helper, TensorProto
+
+          def die(m): print('[ERR] ' + m); sys.exit(1)
+          args = []; DEBUG = False; SPLITK = 0
+          i = 1
+          while i < len(sys.argv):
+              a = sys.argv[i]
+              if a == '--debug-outputs': DEBUG = True
+              elif a == '--split-after':
+                  i += 1; SPLITK = int(sys.argv[i])
+              else: args.append(a)
+              i += 1
+          if len(args) < 3: die('usage: q35_build_onnx.py <mmproj.gguf> <P> <out_dir> [--debug-outputs] [--split-after K]')
+          mmproj, P, out_dir = args[0], int(args[1]), args[2]
+          if P % 2: die('P must be even')
+          N = P * P; M = P // 2; NT = M * M
+          BASE = 'q35v_P%d' % P
+          os.chdir(out_dir)
+          T0 = time.time()
+          f32 = np.float32
+
+          f = open(mmproj, 'rb')
+          def rd(fmt): s = struct.calcsize(fmt); return struct.unpack(fmt, f.read(s))[0]
+          def rstr(): n = rd('<Q'); return f.read(n).decode('utf-8', 'replace')
+          def rval(t):
+              if t == 0: return rd('<B')
+              if t == 1: return rd('<b')
+              if t == 2: return rd('<H')
+              if t == 3: return rd('<h')
+              if t == 4: return rd('<I')
+              if t == 5: return rd('<i')
+              if t == 6: return rd('<f')
+              if t == 7: return rd('<B') != 0
+              if t == 8: return rstr()
+              if t == 9:
+                  et = rd('<I'); n = rd('<Q'); return [rval(et) for _ in range(n)]
+              if t in (10, 11): return rd('<Q')
+              if t == 12: return rd('<d')
+              raise ValueError(t)
+          if f.read(4) != b'GGUF': die('not a GGUF file')
+          rd('<I'); nt = rd('<Q'); nkv = rd('<Q')
+          kvs = {}
+          for _ in range(nkv):
+              k = rstr(); t = rd('<I'); kvs[k] = rval(t)
+          tens = {}
+          for _ in range(nt):
+              name = rstr(); ndm = rd('<I'); dims = [rd('<Q') for _ in range(ndm)]; tt = rd('<I'); off = rd('<Q')
+              tens[name] = (dims, tt, off)
+          align = kvs.get('general.alignment', 32)
+          data_start = (f.tell() + align - 1) // align * align
+          NPD = {0: np.float32, 1: np.float16}
+          def get(name):
+              if name not in tens: die('missing tensor ' + name)
+              dims, tt, off = tens[name]
+              shape = tuple(reversed(dims)); cnt = int(np.prod(shape))
+              f.seek(data_start + off)
+              a = np.fromfile(f, dtype=NPD[tt], count=cnt).reshape(shape)
+              return a if a.dtype == np.float32 else a.astype(np.float32)
+          def expect(name, shape):
+              a = get(name)
+              if a.shape != shape: die('%s shape %s != %s' % (name, a.shape, shape))
+              return a
+          DEPTH = 0
+          while ('v.blk.%d.attn_qkv.weight' % DEPTH) in tens: DEPTH += 1
+          if DEPTH != 27: die('unexpected depth %d' % DEPTH)
+          if SPLITK and not (0 < SPLITK < DEPTH): die('--split-after must be 1..%d' % (DEPTH - 1))
+          print('[gguf] tensors=%d depth=%d | grid P=%d N=%d tokens=%d | pos_interp=%s | split_after=%d | %.1fs' % (
+              nt, DEPTH, P, N, NT, 'none' if P == 48 else 'bilinear-align-corners', SPLITK, time.time() - T0))
+
+          yb, xb, dy, dx = np.meshgrid(np.arange(M), np.arange(M), np.arange(2), np.arange(2), indexing='ij')
+          src = ((2 * yb + dy) * P + (2 * xb + dx)).reshape(-1)
+          E = expect('v.position_embd.weight', (2304, 1152)).reshape(48, 48, 1152)
+          if P != 48:
+              sc = np.arange(P, dtype=np.float64) * (47.0 / (P - 1))
+              def interp_axis0(a):
+                  i0 = np.floor(sc).astype(np.int64); i1 = np.minimum(i0 + 1, 47)
+                  w1 = (sc - i0).astype(f32); w0 = (1.0 - w1).astype(f32)
+                  return (a[i0] * w0[:, None, None] + a[i1] * w1[:, None, None]).astype(f32)
+              E = interp_axis0(E)
+              E = interp_axis0(np.ascontiguousarray(E.transpose(1, 0, 2))).transpose(1, 0, 2)
+          POS_T = np.ascontiguousarray(E.reshape(N, 1152)[src])
+          y = (2 * yb + dy).reshape(-1); x = (2 * xb + dx).reshape(-1)
+          inv = 10000.0 ** (-2.0 * np.arange(18, dtype=np.float64) / 36.0)
+          ang = np.concatenate([y[:, None] * inv[None, :], x[:, None] * inv[None, :]], 1).astype(f32)
+          COS = np.cos(ang).reshape(N, 1, 36); SIN = np.sin(ang).reshape(N, 1, 36)
+          W0 = expect('v.patch_embd.weight', (1152, 3, 16, 16)); W1 = expect('v.patch_embd.weight.1', (1152, 3, 16, 16))
+          PATCHW = (W0 + W1).reshape(1152, 768).T
+          PATCHB = expect('v.patch_embd.bias', (1152,))
+          print('[tables] pos_table %s rope cos/sin %s | %.1fs' % (POS_T.shape, COS.shape, time.time() - T0))
+
+          def build(part):
+              nodes = []; inits = []; cnt = [0]
+              def nn(p): cnt[0] += 1; return '%s_%d' % (p, cnt[0])
+              def init(name, arr, dtype=np.float32):
+                  inits.append(numpy_helper.from_array(np.ascontiguousarray(arr, dtype=dtype), name)); return name
+              def iconst(v): return init(nn('i'), np.asarray(v, np.int64), np.int64)
+              def nd(op, ins, out=None, **kw):
+                  o = out or nn(op.lower())
+                  nodes.append(helper.make_node(op, ins, [o], name=nn('n'), **kw)); return o
+              def lin(prefix, wname, bname, wshape, bshape):
+                  return init(prefix + wname + '.B', np.ascontiguousarray(expect(prefix + wname, wshape).T)), init(prefix + bname, expect(prefix + bname, bshape))
+              c_eps = init('c_eps', np.array([[1e-6]], f32))
+              c_half = init('c_half', np.array([0.5], f32)); c_one = init('c_one', np.array([1.0], f32))
+              c_c1 = init('c_c1', np.array([0.7978845608028654], f32)); c_c2 = init('c_c2', np.array([0.044715], f32))
+              c_scale = init('c_scale', np.array([1.0 / np.sqrt(72.0)], f32))
+              cos = init('rope_cos', COS); sin = init('rope_sin', SIN)
+              s0 = iconst([0]); s36 = iconst([36]); e36 = iconst([36]); e72 = iconst([72])
+              s1152 = iconst([1152]); e1152 = iconst([1152]); s2304 = iconst([2304]); e2304 = iconst([2304]); e3456 = iconst([3456])
+              ax1 = iconst([1]); st1 = iconst([1]); ax2 = iconst([2])
+              sh_q = iconst([N, 16, 72]); sh_o = iconst([N, 1152]); sh_m = iconst([NT, 4608])
+              def gelu(u):
+                  u3 = nd('Mul', [nd('Mul', [u, u]), u])
+                  inner = nd('Add', [u, nd('Mul', [u3, c_c2])])
+                  t = nd('Tanh', [nd('Mul', [inner, c_c1])])
+                  return nd('Mul', [nd('Mul', [u, c_half]), nd('Add', [t, c_one])])
+              def layernorm(x, p):
+                  w = init(p + '.w', expect(p + '.weight', (1152,))[None, :])
+                  b = init(p + '.b', expect(p + '.bias', (1152,))[None, :])
+                  mu = nd('ReduceMean', [x], axes=[1], keepdims=1)
+                  d = nd('Sub', [x, mu])
+                  var = nd('ReduceMean', [nd('Mul', [d, d])], axes=[1], keepdims=1)
+                  sq = nd('Sqrt', [nd('Add', [var, c_eps])])
+                  return nd('Add', [nd('Mul', [nd('Div', [d, sq]), w]), b])
+              def rope(t):
+                  t1 = nd('Slice', [t, s0, e36, ax2, st1]); t2 = nd('Slice', [t, s36, e72, ax2, st1])
+                  return nd('Concat', [nd('Sub', [nd('Mul', [t1, cos]), nd('Mul', [t2, sin])]),
+                                       nd('Add', [nd('Mul', [t1, sin]), nd('Mul', [t2, cos])])], axis=2)
+              def blocks(X, k0, k1, final_out=None):
+                  for i in range(k0, k1):
+                      p = 'v.blk.%d.' % i
+                      Y = layernorm(X, p + 'ln1')
+                      Wq, Bq = lin(p, 'attn_qkv.weight', 'attn_qkv.bias', (3456, 1152), (3456,))
+                      qkv = nd('Gemm', [Y, Wq, Bq], alpha=1.0, transA=0, transB=0)
+                      q = nd('Reshape', [nd('Slice', [qkv, s0, e1152, ax1, st1]), sh_q])
+                      k = nd('Reshape', [nd('Slice', [qkv, s1152, e2304, ax1, st1]), sh_q])
+                      v = nd('Reshape', [nd('Slice', [qkv, s2304, e3456, ax1, st1]), sh_q])
+                      qh = nd('Transpose', [rope(q)], perm=[1, 0, 2]); kh = nd('Transpose', [rope(k)], perm=[1, 0, 2]); vh = nd('Transpose', [v], perm=[1, 0, 2])
+                      S = nd('Mul', [nd('MatMul', [qh, nd('Transpose', [kh], perm=[0, 2, 1])]), c_scale])
+                      O = nd('Reshape', [nd('Transpose', [nd('MatMul', [nd('Softmax', [S], axis=-1), vh])], perm=[1, 0, 2]), sh_o])
+                      Wo, Bo = lin(p, 'attn_out.weight', 'attn_out.bias', (1152, 1152), (1152,))
+                      X = nd('Add', [X, nd('Gemm', [O, Wo, Bo], alpha=1.0, transA=0, transB=0)])
+                      Wu, Bu = lin(p, 'ffn_up.weight', 'ffn_up.bias', (4304, 1152), (4304,))
+                      Wd, Bd = lin(p, 'ffn_down.weight', 'ffn_down.bias', (1152, 4304), (1152,))
+                      X = nd('Add', [X, nd('Gemm', [gelu(nd('Gemm', [layernorm(X, p + 'ln2'), Wu, Bu], alpha=1.0, transA=0, transB=0)), Wd, Bd], alpha=1.0, transA=0, transB=0)],
+                              out=(final_out if (i == k1 - 1 and final_out) else None))
+                  return X
+              ins = []; outs = []
+              if part == 'p2':
+                  X = blocks('bdry', SPLITK, DEPTH)
+                  ins = [helper.make_tensor_value_info('bdry', TensorProto.FLOAT, [N, 1152])]
+              else:
+                  Wp = init('patch.W', PATCHW); bp = init('patch.b', PATCHB); pos_t = init('pos_table', POS_T)
+                  X = nd('Add', [nd('Gemm', ['pixel_values', Wp, bp], alpha=1.0, transA=0, transB=0), pos_t], 'inp_pos')
+                  ins = [helper.make_tensor_value_info('pixel_values', TensorProto.FLOAT, [N, 768])]
+                  X = blocks(X, 0, SPLITK if part == 'p1' else DEPTH, final_out='bdry' if part == 'p1' else None)
+              if part == 'p1':
+                  outs = [helper.make_tensor_value_info('bdry', TensorProto.FLOAT, [N, 1152])]
+              else:
+                  Xm = layernorm(X, 'v.post_ln')
+                  R = nd('Reshape', [Xm, sh_m])
+                  Wm0, Bm0 = lin('mm.', '0.weight', '0.bias', (4608, 4608), (4608,))
+                  Wm2, Bm2 = lin('mm.', '2.weight', '2.bias', (4096, 4608), (4096,))
+                  embd = nd('Gemm', [gelu(nd('Gemm', [R, Wm0, Bm0], alpha=1.0, transA=0, transB=0)), Wm2, Bm2], alpha=1.0, transA=0, transB=0, out='embd')
+                  outs = [helper.make_tensor_value_info('embd', TensorProto.FLOAT, [NT, 4096])]
+                  if part == 'whole' and DEBUG:
+                      outs += [helper.make_tensor_value_info('inp_pos', TensorProto.FLOAT, [N, 1152]),
+                               helper.make_tensor_value_info('premerge', TensorProto.FLOAT, [N, 1152])]
+                      nd('Identity', [Xm], 'premerge')
+              ops = collections.Counter(n.op_type for n in nodes)
+              raw = sum(len(t.raw_data) for t in inits)
+              return nodes, inits, ins, outs, ops, raw
+
+          def save(part, suffix):
+              NAME = BASE + suffix
+              nodes, inits, ins, outs, ops, raw = build(part)
+              print('[graph%s] nodes=%d initializers=%d raw=%.1fMB | ops: %s' % (suffix or '(whole)', len(nodes), len(inits), raw / 1e6, ' '.join('%s=%d' % kv for kv in sorted(ops.items()))))
+              graph = helper.make_graph(nodes, 'model', ins, outs, initializer=inits)
+              model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)], producer_name='q35_build_onnx')
+              model.ir_version = 8
+              path = NAME + '.onnx'
+              t1 = time.time()
+              onnx.save_model(model, path, save_as_external_data=True, all_tensors_to_one_file=True, location=NAME + '.onnx.data', size_threshold=1024)
+              print('[save] %s (%d bytes) + %s.onnx.data (%d bytes) | save %.1fs | total %.1fs' % (
+                  path, os.path.getsize(path), NAME, os.path.getsize(NAME + '.onnx.data'), time.time() - t1, time.time() - T0))
+
+          if SPLITK:
+              save('p1', '_p1')
+              save('p2', '_p2')
+          else:
+              save('whole', '_dbg' if DEBUG else '')
+          print('BUILD_OK')
+          PY
+          cd "$W"
+          python3 q35_build_onnx.py mmproj-F16.gguf "$P" "$W" 2>&1 | tee build.log
+          [ -s "q35v_P${P}.onnx" ] && [ -s "q35v_P${P}.onnx.data" ] || { echo BUILD_FAILED; tail -n 30 build.log; exit 1; }
+          if [ "$SPLITK" != "0" ]; then
+            python3 q35_build_onnx.py mmproj-F16.gguf "$P" "$W" --split-after "$SPLITK" 2>&1 | tee -a build.log
+            [ -s "q35v_P${P}_p1.onnx" ] && [ -s "q35v_P${P}_p2.onnx" ] || { echo SPLIT_BUILD_FAILED; tail -n 30 build.log; exit 1; }
+          fi
+          grep -c BUILD_OK build.log | sed 's/^/  BUILD_OK count: /'
+          ls -la "$W"/q35v_P${P}*.onnx "$W"/q35v_P${P}*.onnx.data | sed 's/^/  /'
+          df -h "$W" | tail -n 1
+
+      - name: Verify in ORT (whole vs chained 2-part on synthetic input)
+        run: |
+          cd "$W"
+          python3 - <<'PY' 2>&1 | tee verify.log
+          import os, time, numpy as np, onnxruntime as ort
+          P = int(os.environ['P']); N = P * P; M = P // 2; NT = M * M; side = 16 * P
+          rng = np.random.default_rng(20261219)
+          img = rng.integers(0, 256, size=(side * side * 3), dtype=np.uint8)
+          x = ((img.reshape(side, side, 3).astype(np.float32) / 255.0 - 0.5) / 0.5).astype(np.float32)
+          X = np.ascontiguousarray(x.transpose(2, 0, 1))
+          pf = X.reshape(3, P, 16, P, 16).transpose(1, 3, 0, 2, 4).reshape(N, 768)
+          yb, xb, dy, dx = np.meshgrid(np.arange(M), np.arange(M), np.arange(2), np.arange(2), indexing='ij')
+          pf = np.ascontiguousarray(pf[((2 * yb + dy) * P + (2 * xb + dx)).reshape(-1)])
+          print('[input] pixel_values %s mean=%.4f std=%.4f' % (pf.shape, pf.mean(), pf.std()))
+          def run(m, feed):
+              so = ort.SessionOptions(); so.intra_op_num_threads = 4; so.log_severity_level = 3
+              s = ort.InferenceSession(m, so, providers=['CPUExecutionProvider'])
+              names = [o.name for o in s.get_outputs()]
+              t0 = time.time(); outs = s.run(None, feed)
+              return dict(zip(names, outs)), time.time() - t0
+          w, dt = run('q35v_P%d.onnx' % P, {'pixel_values': pf})
+          e1 = w['embd']
+          print('[whole] outputs=%s run %.1fs | embd %s mean=%.5f std=%.5f finite=%s' % (
+              list(w), dt, e1.shape, e1.mean(), e1.std(), bool(np.isfinite(e1).all())))
+          assert e1.shape == (NT, 4096) and np.isfinite(e1).all(), 'bad whole output'
+          if int(os.environ['SPLITK']) != 0:
+              r1, _ = run('q35v_P%d_p1.onnx' % P, {'pixel_values': pf})
+              b = r1['bdry']
+              print('[p1] bdry %s mean=%.5f std=%.5f finite=%s' % (b.shape, b.mean(), b.std(), bool(np.isfinite(b).all())))
+              r2, _ = run('q35v_P%d_p2.onnx' % P, {'bdry': b})
+              e2 = r2['embd']
+              A = e1.astype(np.float64).reshape(NT, -1); B = e2.astype(np.float64).reshape(NT, -1)
+              d = np.abs(A - B)
+              cs = (A * B).sum(1) / (np.linalg.norm(A, axis=1) * np.linalg.norm(B, axis=1) + 1e-30)
+              print('[chain] p1->p2 vs whole: max|d|=%.3e mean|d|=%.3e | row cos min=%.8f mean=%.8f' % (d.max(), d.mean(), cs.min(), cs.mean()))
+              assert d.max() < 1e-2, 'chain mismatch'
+          print('VERIFY_OK')
+          PY
+          grep -q VERIFY_OK verify.log || { echo VERIFY_FAILED; tail -n 20 verify.log; exit 1; }
+
+      - name: Convert models (fp16) and build aarch64-android model libs
+        run: |
+          cd "$W"
+          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | head -n 1)
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then echo "NDK_NOT_FOUND"; ls /usr/local/lib/android/sdk 2>/dev/null || true; exit 1; fi
+          export ANDROID_NDK_ROOT="$NDK" ANDROID_NDK_HOME="$NDK" ANDROID_NDK="$NDK"
+          export PATH="$NDK:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          echo "NDK: $NDK"
+          source "qairt/${QVER}/bin/envsetup.sh"
+          echo "QNN_SDK_ROOT=$QNN_SDK_ROOT"
+          for m in p1 p2 whole; do
+            case "$m" in
+              whole) IN="$W/q35v_P${P}.onnx"; LIBN="q35v_P${P}";;
+              *) IN="$W/q35v_P${P}_${m}.onnx"; LIBN="q35v_P${P}_${m}";;
+            esac
+            if [ "$m" != "whole" ] && [ "$SPLITK" = "0" ]; then echo "skip $m (no split)"; continue; fi
+            [ -s "$IN" ] || { echo "skip $m (no onnx)"; continue; }
+            mkdir -p "out/$m"
+            if [ "$m" = "whole" ]; then
+              ( cd "out/$m"
+                set +e
+                ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 12
+                echo "converter rc=${PIPESTATUS[0]} $m"
+                set -e
+                [ -s model.cpp ] && [ -s model.bin ] || { echo "CONVERTER_OUTPUT_MISSING $m"; ls -la; exit 1; }
+                set +e
+                ( time qnn-model-lib-generator -c model.cpp -b model.bin -l "$LIBN" -o . -t aarch64-android ) 2>&1 | tee modgen_android.log | tail -n 6
+                echo "generator rc=${PIPESTATUS[0]} $m"
+                set -e
+                SO=$(find . -path '*aarch64-android*' -name "lib${LIBN}.so" 2>/dev/null | head -n 1)
+                if [ -z "$SO" ] || [ ! -s "$SO" ]; then echo "ANDROID_MODEL_LIB_MISSING $m"; find . -maxdepth 4 -type f | head -n 20; exit 1; fi
+                SYMS="$(objdump -T "$SO" 2>/dev/null | awk '{print $NF}'; readelf --dyn-syms --use-dynamic -W "$SO" 2>/dev/null | awk '{print $NF}')"
+                printf '%s\n' "$SYMS" | grep -q '^QnnModel_composeGraphs$' || { echo "MODEL_PROVIDER_SYMBOL_MISSING $m"; exit 1; }
+                echo "MODEL_PROVIDER_OK $m"
+                echo "android model lib $m: $SO ($(stat -c%s "$SO") bytes)"
+              ) || { echo "CONVERT_whole_FAILED (continuing; the 2-part libs remain the fallback)"; rm -f out/whole/model.cpp out/whole/model.bin; }
+            else
+              ( cd "out/$m"
+                set +e
+                ( time qnn-onnx-converter --input_network "$IN" --output_path model.cpp --float_bitwidth 16 ) 2>&1 | tee convert.log | tail -n 12
+                echo "converter rc=${PIPESTATUS[0]} $m"
+                set -e
+                [ -s model.cpp ] && [ -s model.bin ] || { echo "CONVERTER_OUTPUT_MISSING $m"; ls -la; exit 1; }
+                set +e
+                ( time qnn-model-lib-generator -c model.cpp -b model.bin -l "$LIBN" -o . -t aarch64-android ) 2>&1 | tee modgen_android.log | tail -n 6
+                echo "generator rc=${PIPESTATUS[0]} $m"
+                set -e
+                SO=$(find . -path '*aarch64-android*' -name "lib${LIBN}.so" 2>/dev/null | head -n 1)
+                if [ -z "$SO" ] || [ ! -s "$SO" ]; then echo "ANDROID_MODEL_LIB_MISSING $m"; find . -maxdepth 4 -type f | head -n 20; exit 1; fi
+                SYMS="$(objdump -T "$SO" 2>/dev/null | awk '{print $NF}'; readelf --dyn-syms --use-dynamic -W "$SO" 2>/dev/null | awk '{print $NF}')"
+                printf '%s\n' "$SYMS" | grep -q '^QnnModel_composeGraphs$' || { echo "MODEL_PROVIDER_SYMBOL_MISSING $m"; exit 1; }
+                echo "MODEL_PROVIDER_OK $m"
+                echo "android model lib $m: $SO ($(stat -c%s "$SO") bytes)"
+              ) || { echo "CONVERT_${m}_FAILED"; exit 1; }
+            fi
+            rm -f "$IN" "$IN.data"
+            df -h "$W" | tail -n 1
+          done
+          echo "--- converter error lines (excluding known benign GEMM->FC notes) ---"
+          grep -i -E 'No translation|error|traceback|fail' out/*/convert.log 2>/dev/null | grep -v 'GEMM operation is not supported in the general case' | head -n 12 || true
+
+      - name: Assemble dist (model libs + logs)
+        run: |
+          cd "$W/out"
+          rm -rf dist && mkdir -p dist
+          for m in p1 p2 whole; do
+            case "$m" in whole) SUF="";; *) SUF="_$m";; esac
+            LIBN="q35v_P${P}${SUF}"
+            find "$W/out/$m" -name "lib${LIBN}.so" -exec cp {} dist/ \; 2>/dev/null || true
+            cp "$m/convert.log" "dist/convert_${m}.log" 2>/dev/null || true
+            cp "$m/modgen_android.log" "dist/modgen_${m}.log" 2>/dev/null || true
+          done
+          cp "$W/build.log" "$W/verify.log" dist/ 2>/dev/null || true
+          ls -la dist | sed 's/^/  /'
+          du -sh dist
+          rm -f "$W"/q35v_P${P}*.onnx "$W"/q35v_P${P}*.onnx.data
+          df -h "$W" | tail -n 1
+
+      - name: Publish model libs and logs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd "$W/out"
+          for n in libq35v_P${P}_p1.so libq35v_P${P}_p2.so; do [ -s "dist/$n" ] || { echo "DIST_MISSING $n"; ls -la dist; exit 1; }; done
+          SIDE=$((16 * P)); NTOK=$(( (P / 2) * (P / 2) ))
+          NOTES="Qwen3.5-9B vision tower (qwen3vl arch: 27 blocks, hidden 1152, 16 heads, merger to 4096) rebuilt as ONNX from unsloth/Qwen3.5-9B-GGUF mmproj-F16.gguf (fixed grid P=${P}: ${SIDE}px input, ${NTOK} image tokens), QAIRT ${QVER} converter fp16, aarch64-android QNN model libraries for HTP v68: libq35v_P${P}_p1.so + libq35v_P${P}_p2.so (2-part split after block ${SPLITK}, ORT chain-verified against the whole-graph model)"
+          if [ -s "dist/libq35v_P${P}.so" ]; then NOTES="$NOTES + libq35v_P${P}.so (whole model)"; fi
+          gh release create "$TAG" --repo "$REPO" --title "Qwen3.5-9B vision QNN v68 P=${P} (${TAG})" --notes "$NOTES" || gh release view "$TAG" --repo "$REPO" >/dev/null
+          gh release upload "$TAG" --repo "$REPO" dist/* --clobber
+          echo "published $TAG"
+
+      - name: Save logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: convert-logs
+          path: |
+            ${{ env.W }}/build.log
+            ${{ env.W }}/verify.log
+            ${{ env.W }}/out/p1/convert.log
+            ${{ env.W }}/out/p1/modgen_android.log
+            ${{ env.W }}/out/p2/convert.log
+            ${{ env.W }}/out/p2/modgen_android.log
+            ${{ env.W }}/out/whole/convert.log
+            ${{ env.W }}/out/whole/modgen_android.log
+          if-no-files-found: ignore
+          retention-days: 14
